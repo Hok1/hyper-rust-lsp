@@ -1,0 +1,150 @@
+{
+  "note": "Contract fragments for mock transport, not a buildable Maven project. Positions use UTF-16.",
+  "documents": {
+    "Api.java": "interface Api { void run(); }",
+    "Caller.java": "class Caller { Api api; void go(){ api.run(); } }",
+    "Service.java": "class Service implements Api { public void run(){} }",
+    "unicode.ts": "const s = '中🚀'; export function openFile() {}",
+    "Route.java": "@GetMapping(\"/users/{id}\") public User get() { return null; }",
+    "user.ts": "fetch('/users/42?full=true')"
+  },
+  "request": {
+    "contract": "H1",
+    "requestId": "r1",
+    "workspaceId": "W1",
+    "sessionId": "S1",
+    "revision": 7,
+    "operation": "definition",
+    "document": {
+      "uri": "file:///fixture/Caller.java",
+      "version": 1
+    },
+    "position": {
+      "line": 0,
+      "character": 39
+    },
+    "limit": 50,
+    "cursor": null
+  },
+  "response": {
+    "contract": "H1",
+    "requestId": "r1",
+    "workspaceId": "W1",
+    "sessionId": "S1",
+    "revision": 7,
+    "status": "ok",
+    "complete": true,
+    "nextCursor": null,
+    "items": [
+      {
+        "uri": "file:///fixture/Api.java",
+        "range": {
+          "start": {
+            "line": 0,
+            "character": 21
+          },
+          "end": {
+            "line": 0,
+            "character": 24
+          }
+        },
+        "name": "run",
+        "kind": "method",
+        "confidence": "exact",
+        "providerId": "java"
+      }
+    ]
+  },
+  "expectedImplementation": {
+    "uri": "file:///fixture/Service.java",
+    "range": {
+      "start": {
+        "line": 0,
+        "character": 43
+      },
+      "end": {
+        "line": 0,
+        "character": 46
+      }
+    }
+  },
+  "utf16": {
+    "uri": "file:///fixture/unicode.ts",
+    "range": {
+      "start": {
+        "line": 0,
+        "character": 33
+      },
+      "end": {
+        "line": 0,
+        "character": 41
+      }
+    }
+  },
+  "routes": [
+    {
+      "workspaceId": "W1",
+      "revision": 7,
+      "method": "GET",
+      "confidence": "exact",
+      "direction": "definition",
+      "path": "/users/{id}",
+      "uri": "file:///fixture/Route.java",
+      "range": {
+        "start": {
+          "line": 0,
+          "character": 13
+        },
+        "end": {
+          "line": 0,
+          "character": 24
+        }
+      }
+    },
+    {
+      "workspaceId": "W1",
+      "revision": 7,
+      "method": "GET",
+      "confidence": "exact",
+      "direction": "call",
+      "path": "/users/42?full=true",
+      "uri": "file:///fixture/user.ts",
+      "range": {
+        "start": {
+          "line": 0,
+          "character": 7
+        },
+        "end": {
+          "line": 0,
+          "character": 26
+        }
+      }
+    }
+  ],
+  "cases": [
+    [
+      "GET /users/42?full=true",
+      "match"
+    ],
+    [
+      "POST /users/42",
+      "no match"
+    ],
+    [
+      "GET /users/42/details",
+      "no match"
+    ],
+    [
+      "W2 GET /users/42",
+      "no match"
+    ],
+    [
+      "revision 6 returned after revision 7",
+      "stale"
+    ],
+    [
+      "two inferred matches",
+      "show candidates"
+    ]
+  ]
+}
