@@ -1,6 +1,6 @@
-# Rust 共享文件事实 · Windows x64 v0.1.2
+# Rust 共享文件事实 · Windows x64 v0.1.3
 
-基于 Rust v0.1.0 f72191734a039e792916dda49492cf7e59f79dcf。Cargo.toml、Cargo.lock、docs/CORE_REVISION 固定 Core ed86aef4d103926b6fc4e886313b61a19bd41fe3。默认不启用 SQLite。
+基于 Rust v0.1.0 f72191734a039e792916dda49492cf7e59f79dcf。Cargo.toml、Cargo.lock、docs/CORE_REVISION 固定 Core 27de6fd9ac58bda3bf256ddd8e1f57b82f88e5c9。默认不启用 SQLite。
 
 ## 复现
 
@@ -25,6 +25,10 @@ $cache 表示已创建、仅当前用户可访问、工程外且本次授权专�
 ~~~
 
 预计首次 parses=2，重启 hits=2、parses=0。hits 仅表示磁盘命中。--cache-stats 将统计写入 stderr。命令行输入上限 20,000,000 B，总显式预算 64 MiB，提取预留 32 MiB，数据库额度 100,000,000 B。见 [重启与隔离测试](../tests/persisted.rs)。SQLite 及跨语言缓存由 Core 管理。缓存保留标识符与引用信息，须按私有数据管理。cfg 和显示签名使用源范围，在当前授权文本上还原。
+
+## 分批释放已保存源码
+
+宿主消费完查询结果并释放文本引用后，可按当前会话和 revision 调用 Core 的 `Runtime::release_saved`。旧票据随即过期，已释放的模块不再可见，缺失模块的查询保持 Partial。宿主保留完整授权清单，重新核实源码后通过 Saved 提交。启用 SQLite 时，相同内容可复用持久事实，修改内容仅重新提取受影响文件。真实删除仍使用 Deleted。默认内存模式不保证释放后免解析。见 [跨文件导航和重新授权测试](../tests/persisted.rs)。
 
 ## 入口和所有权
 

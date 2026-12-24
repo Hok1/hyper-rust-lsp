@@ -75,6 +75,46 @@ fn check(rust: &SharedRust, id: &str, line: u32) {
 }
 
 #[test]
+fn released_module_needs_resubmission_before_sqlite_reuse() {
+    let dir = Scratch::new("release");
+    let budget = Arc::new(Budget::new(8 << 20));
+    let rt = dir.open(&budget);
+    let rust = SharedRust::install(&rt, ROOT, "pair_api", 2 << 20).unwrap();
+    let host = rt.session("host").unwrap();
+    let c = Cancellation::default();
+    sources(&rt, BASE);
+    check(&rust, "cold", 0);
+    assert_eq!(rust.parses(), 2);
+
+    let old = host.view(rust.analysis(), MODEL).unwrap();
+    assert_eq!(
+        rt.release_saved(&host, host.revision(), &[MODEL], &c),
+        Ok(BASE.len())
+    );
+    assert!(matches!(host.facts(&old, &c), Err(Error::Stale)));
+    assert!(matches!(
+        host.view(rust.analysis(), MODEL),
+        Err(Error::Missing)
+    ));
+    let (p, h) = rust.connect("missing", 65536).unwrap();
+    let req=serde_json::from_value(serde_json::json!({"contract":"H1","workspaceId":"w","requestId":"missing","sessionId":"missing","revision":h.revision(),"operation":"workspaceSymbol","query":"Render"})).unwrap();
+    let page = collect(&p, &h, &req, &c);
+    assert_eq!(page.status, Status::Partial);
+    assert!(page.items.is_empty());
+    p.release(&h, None, "done");
+
+    rt.apply(&[saved(MODEL, BASE)]).unwrap();
+    check(&rust, "warm", 0);
+    let stats = rt.cache_stats().unwrap();
+    assert_eq!((rust.parses(), stats.hits, stats.writes), (2, 1, 2));
+    rt.release_saved(&host, host.revision(), &[MODEL], &c)
+        .unwrap();
+    rt.apply(&[saved(MODEL, &format!("\n{BASE}"))]).unwrap();
+    check(&rust, "changed", 1);
+    assert_eq!(rust.parses(), 3);
+}
+
+#[test]
 fn pair_restart_incremental_and_invalidation() {
     let dir = Scratch::new("pair");
     let budget = Arc::new(Budget::new(8 << 20));
