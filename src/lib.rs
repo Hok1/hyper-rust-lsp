@@ -140,6 +140,8 @@ struct Index {
     #[serde(skip)]
     lines: Vec<usize>,
 }
+// Guarded item and its cfg predicate, as source byte ranges.
+type GuardSpans = (std::ops::Range<usize>, std::ops::Range<usize>);
 // Most leaf files do not need import, cfg or implementation tables.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Relations {
@@ -147,7 +149,7 @@ struct Relations {
     type_uses: Vec<(std::ops::Range<usize>, String)>,
     conditional: BTreeSet<String>,
     conditional_impls: BTreeSet<usize>,
-    guards: Map<String, Vec<(std::ops::Range<usize>, std::ops::Range<usize>)>>,
+    guards: Map<String, Vec<GuardSpans>>,
     implementations: Vec<(String, Symbol)>,
     uncertain_imports: BTreeSet<String>,
     unresolved_globs: BTreeSet<String>,
