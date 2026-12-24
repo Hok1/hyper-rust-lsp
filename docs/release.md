@@ -38,7 +38,7 @@ gh workflow run publish.yml --ref main -f run_id=SUCCESSFUL_PUSH_RUN_ID -f tag=v
 
 ## v0.1.1 来源校验
 
-CI 以 sqlite 特性构建 Windows CLI，默认运行时使用内存。解包后验证版本、H1、stdio 和两次独立 index 的缓存统计。两个对照宿主都创建 Core Runtime，Rust 宿主额外绑定 SharedRust。链接文件的差值不能代替 Desktop 的实际体积。发布任务在创建新标签前对所有文件生成并验证 GitHub 构建来源证明。
+CI 只从不链接 SQLite 的构建中选择发布资产。解包后验证版本、H1、stdio 和拒绝磁盘选项。按获胜参数额外启用 sqlite 构建一次，测试两次独立 index 的缓存统计，并在 JSON 的 sqlite_comparison 记录体积。两个对照宿主都创建 Core Runtime，Rust 宿主额外绑定 SharedRust。链接文件的差值不能代替 Desktop 的实际体积。发布任务在创建新标签前对所有文件生成并验证 GitHub 构建来源证明。
 
 ~~~powershell
 gh attestation verify hyper-rust-lsp-v0.1.1-x86_64-pc-windows-msvc.tar.xz -R Hok1/hyper-rust-lsp --source-digest $commit --signer-workflow Hok1/hyper-rust-lsp/.github/workflows/publish.yml

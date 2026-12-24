@@ -59,7 +59,10 @@ for target in ["x86_64-pc-windows-msvc"]:
     assert record["core"] == Path("docs/CORE_REVISION").read_text().strip()
     w = record["winner"]
     assert w == min(record["profiles"], key=lambda r: r["archive_bytes"])
-    assert w["commit"] == sha and w["target"] == target and w["sqlite"] is True
+    assert w["commit"] == sha and w["target"] == target and w["sqlite"] is False
+    comparison = record["sqlite_comparison"]
+    assert comparison["sqlite"] is True
+    assert all(comparison[k] == w[k] for k in ["profile", "settings", "syn_defaults", "target", "commit", "core"])
     data = (reports / name).read_bytes()
     assert (
         len(data) == w["archive_bytes"]
@@ -84,9 +87,10 @@ for target in ["x86_64-pc-windows-msvc"]:
 notes.extend(
     [
         "",
-        "Windows x64 CLI and stdio server. Memory by default. Optional Core SQLite for index/query with an explicitly authorized private --cache-dir. Extract with `tar -xf` and run `hyper-rust-lsp --version`.",
+        "Windows x64 CLI and stdio server. In-memory CLI without SQLite. For persistent index/query, build the source with --features sqlite and supply an authorized private --cache-dir. Extract with `tar -xf` and run `hyper-rust-lsp --version`.",
         "Each JSON records all tested profiles and the Core revision. The archive target is <1,000,000 bytes. Linked delta compares two minimal hosts, not a Desktop measurement. Source archives are separate.",
         "",
+        f"Same-profile SQLite comparison only (not shipped): {comparison['archive_bytes']} B compressed and {comparison['cli_bytes']} B raw.",
         f"Rust source with pinned Core dependency: {source} ({(out / source).stat().st_size} B).",
         f"Core: {core}. CI: https://github.com/Hok1/hyper-rust-lsp/actions/runs/{sys.argv[3]}",
         "Checksums cover binaries, source, measurement reports and manifest.",

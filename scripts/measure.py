@@ -34,9 +34,10 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def notices():
+def notices(sqlite):
+    flags = ["--features", "sqlite"] if sqlite else []
     metadata = json.loads(
-        output("cargo", "metadata", "--features", "sqlite", "--format-version=1", "--locked", "--offline")
+        output("cargo", "metadata", *flags, "--format-version=1", "--locked", "--offline")
     )
     result = []
     for p in sorted(metadata["packages"], key=lambda p: (p["name"], p["version"])):
@@ -73,7 +74,7 @@ def package(binary, info, licenses):
     return lzma.compress(buf.getvalue(), filters=filters)
 
 
-def smoke(exe, version):
+def smoke(exe, version, sqlite=False):
     assert output(exe, "--version") == version
     root = Path("fixtures/pair").resolve()
     index = json.loads(output(exe, "index", "--root", root, "--json"))
@@ -92,14 +93,22 @@ def smoke(exe, version):
         )
         cache = Path(tmp) / "private"
         cache.mkdir()
-        for hits, parses in [(0, 2), (2, 0)]:
-            check = subprocess.run(
-                [exe, "index", "--root", root / "api", "--cache-dir", cache, "--cache-stats"],
-                capture_output=True, check=True, timeout=60,
+        if not sqlite:
+            denied = subprocess.run(
+                [exe, "index", "--root", root / "api", "--cache-dir", cache],
+                capture_output=True, timeout=60,
             )
-            stats = json.loads(check.stderr)
-            assert json.loads(check.stdout)["complete"]
-            assert (stats["hits"], stats["parses"]) == (hits, parses)
+            assert denied.returncode and b"sqlite feature" in denied.stdout
+            assert not list(cache.iterdir())
+        else:
+            for hits, parses in [(0, 2), (2, 0)]:
+                check = subprocess.run(
+                    [exe, "index", "--root", root / "api", "--cache-dir", cache, "--cache-stats"],
+                    capture_output=True, check=True, timeout=60,
+                )
+                stats = json.loads(check.stderr)
+                assert json.loads(check.stdout)["complete"]
+                assert (stats["hits"], stats["parses"]) == (hits, parses)
     frames = []
     for i, (method, params) in enumerate(
         [
@@ -144,7 +153,6 @@ def main():
         "commit": commit,
         "target": target,
         "compiler": output("rustc", "--version"),
-        "sqlite": True,
         "core": Path("docs/CORE_REVISION").read_text().strip(),
     }
     assert info["core"] in Path("Cargo.lock").read_text()
@@ -155,12 +163,18 @@ def main():
             f"--remap-path-prefix={Path.home()}=/builder",
         ]
     )
-    licenses = notices()
+    licenses = notices(False)
     rows = []
     best = None
     out = Path("dist")
     out.mkdir(exist_ok=True)
-    for label, opt, lto, units, defaults in PROFILES:
+    # Only memory builds are eligible. Rebuild the winning profile once with
+    # SQLite for an apples-to-apples size and restart check on this same SHA.
+    for i in range(len(PROFILES) + 1):
+        sqlite = i == len(PROFILES)
+        if sqlite:
+            i = min(range(len(rows)), key=lambda j: rows[j]["archive_bytes"])
+        label, opt, lto, units, defaults = PROFILES[i]
         profile = {
             "strip": "symbols",
             "lto": lto,
@@ -172,6 +186,8 @@ def main():
             {"CARGO_PROFILE_RELEASE_" + k.upper(): v for k, v in profile.items()}
         )
         args = [] if defaults else ["--no-default-features"]
+        if sqlite:
+            args += ["--features", "sqlite"]
         subprocess.run(
             [
                 "cargo",
@@ -179,7 +195,6 @@ def main():
                 "--release",
                 "--locked",
                 "--offline",
-                "--features", "sqlite",
                 "--bin",
                 NAME,
                 "--example",
@@ -196,18 +211,19 @@ def main():
         for private in (str(Path.home()), str(Path.cwd())):
             if private.encode() in binary or private.encode("utf-16-le") in binary:
                 raise RuntimeError("Unmapped runner path in CLI")
-        smoke(exe, version)
+        smoke(exe, version, sqlite)
         hosts = [base / "examples" / (n + EXE) for n in ("host_base", "host_rust")]
         assert [output(h) for h in hosts] == ["0 0", "5 4"]
         sizes = [h.stat().st_size for h in hosts]
         build = dict(
             **info,
+            sqlite=sqlite,
             profile=label,
             settings=profile,
             syn_defaults=defaults,
             cli_sha256=sha(binary),
         )
-        archive = package(binary, build, licenses)
+        archive = package(binary, build, notices(True) if sqlite else licenses)
         row = dict(
             **build,
             cli_bytes=len(binary),
@@ -217,8 +233,11 @@ def main():
             linked_delta=sizes[1] - sizes[0],
             sha256=sha(archive),
         )
-        rows.append(row)
         print(json.dumps(row), flush=True)
+        if sqlite:
+            comparison = row
+            continue
+        rows.append(row)
         if best is None or len(archive) < len(best):
             best = archive
     winner = min(rows, key=lambda x: x["archive_bytes"])
@@ -235,6 +254,7 @@ def main():
         asset=file,
         winner=winner,
         profiles=rows,
+        sqlite_comparison=comparison,
         under_goal=len(best) < 1_000_000,
     )
     (out / (target + ".json")).write_text(json.dumps(report, indent=2), encoding="utf8")

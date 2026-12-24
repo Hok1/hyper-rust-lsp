@@ -4,7 +4,7 @@
 
 ## 复现
 
-Windows 发布 CLI 编入 sqlite 特性，默认只在内存分析。所有编辑器请求使用宿主 Runtime，无需额外进程。
+Windows 发布 CLI 仅使用内存。以下持久化示例需从源码显式启用 sqlite 特性。所有编辑器请求使用宿主 Runtime，无需额外进程。
 
 ~~~powershell
 cargo fetch --locked
