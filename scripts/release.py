@@ -23,7 +23,7 @@ source = f"hyper-rust-lsp-{tag}-source.tar.gz"
 subprocess.run(
     [
         "git",
-        "-c", "core.autocrlf=false",
+        "-c", "core.autocrlf=false", "-c", "core.eol=lf",
         "archive",
         "--format=tar.gz",
         f"--prefix=hyper-rust-lsp-{version}/",
