@@ -116,11 +116,9 @@ pub(crate) fn walk(
 #[derive(Default)]
 pub(crate) struct Unsupported {
     pub conditional: bool,
-    pub path_override: bool,
 }
 impl<'ast> Visit<'ast> for Unsupported {
     fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
-        self.path_override |= attr.path().is_ident("path");
         self.conditional |= ["cfg", "cfg_attr", "path"]
             .iter()
             .any(|key| attr.path().is_ident(key));

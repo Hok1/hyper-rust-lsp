@@ -697,3 +697,25 @@ fn tauri_proof_requires_current_manifest() {
     }
     assert_eq!(rust.parses(), 1);
 }
+
+#[test]
+fn unknown_cfg_module_is_not_certain() {
+    let (rt, rust, _) = setup();
+    rt.apply(&[
+        saved(
+            LIB,
+            "#[cfg(feature=\"optional\")] pub mod extra;\nfn use_it(){extra::go();}",
+        ),
+        saved("file:///demo/src/extra.rs", "pub fn go(){}"),
+    ])
+    .unwrap();
+    let (p, h) = rust.connect("a", 65536).unwrap();
+    let (r, page) = definition(&p, &h, LIB, 1, 20);
+    assert!(page.direct(&r).is_none());
+    assert_eq!(page.status, Status::Partial);
+    assert!(
+        page.items
+            .iter()
+            .all(|d| d.confidence == Confidence::Inferred)
+    );
+}

@@ -549,25 +549,8 @@ impl Provider {
     }
 }
 impl Provider {
-    pub(crate) fn bind_shared(
-        &mut self,
-        files: Files,
-        revision: u64,
-        seed: &Index,
-        manifest: Option<toml::Value>,
-    ) {
-        // Bound recursive module traversal on a borrowed caller stack.
-        self.index = if files.len() <= 32 && !seed.parts.is_empty() {
-            Arc::new(Index::parse_workspace(
-                &files,
-                Some(seed),
-                &self.features,
-                false,
-                manifest,
-            ))
-        } else {
-            Index::build(&files, Some(seed), &self.features)
-        };
+    pub(crate) fn bind_shared(&mut self, files: Files, revision: u64, index: Arc<Index>) {
+        self.index = index;
         self.files = files;
         self.revision = revision;
         self.epoch = revision;

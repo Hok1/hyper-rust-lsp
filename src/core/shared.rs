@@ -9,17 +9,15 @@ pub struct SharedRust {
     runtime: Runtime,
     root: String,
     spec: Analysis,
-    library: String,
     parses: Arc<AtomicUsize>,
     target: Option<Arc<TrustedLibraryTarget>>,
 }
-pub(super) struct Connection {
+pub(crate) struct Connection {
     session: Arc<Session>,
     pub(super) owns_session: bool,
     pub(super) counter: Arc<AtomicUsize>,
     root: String,
     spec: Analysis,
-    library: String,
 }
 impl SharedRust {
     /// Register once. library is the normalized Cargo library name, not an alias.
@@ -48,7 +46,7 @@ impl SharedRust {
         let workspace = rt.scope().to_owned();
         let spec = Analysis {
             provider: "rust".into(),
-            version: 3,
+            version: 4,
             config: serde_json::json!([workspace, root, library, target]).to_string(),
         };
         let parses = Arc::new(AtomicUsize::new(0));
@@ -58,7 +56,6 @@ impl SharedRust {
             ..Features::default()
         };
         let prefix = root.to_owned();
-        let name = library.to_owned();
         rt.install(spec.clone(), working_bytes, move |uri, text, c| {
             let file = uri
                 .strip_prefix(&prefix)
@@ -70,7 +67,7 @@ impl SharedRust {
             let path = percent_encoding::percent_decode_str(file)
                 .decode_utf8()
                 .map_err(|_| Error::Invalid)?;
-            let bytes = hosted::extract(&workspace, &name, &path, uri, text, c, &features)?;
+            let bytes = hosted::extract(&workspace, &path, uri, text, c, &features)?;
             if bytes.capacity() > working_bytes / 2 {
                 return Err(Error::BudgetExceeded);
             }
@@ -80,7 +77,6 @@ impl SharedRust {
             runtime: rt.clone(),
             root: root.into(),
             spec,
-            library: library.into(),
             parses,
             target,
         })
@@ -116,7 +112,6 @@ impl SharedRust {
             session,
             root: self.root.clone(),
             spec: self.spec.clone(),
-            library: self.library.clone(),
         });
         let h = p.attach(self.runtime.scope(), Value::Null, lease)?;
         Ok((p, h))
@@ -144,74 +139,150 @@ impl Connection {
             .ok_or(Error::Invalid)?;
         serde_json::from_slice(projection(nav, hosted)).map_err(|_| Error::Invalid)
     }
-    // Seed only the reachable conventional library. Index::prepare still checks
-    // module, base, source, feature and Tauri identity before accepting a leaf.
-    pub(super) fn seed(
+    pub(super) fn index(
         &self,
         files: &Files,
-        manifest: Option<&toml::Value>,
         features: &Arc<Features>,
         c: &Cancellation,
-    ) -> Result<Index> {
-        let mut seed = Index::default();
-        let Some(m) = manifest else {
-            return Ok(seed);
+    ) -> Result<Arc<Index>> {
+        let reuse = crate::Reuse::Shared(self, c);
+        // Bound the depth of module traversal on the host thread. A fallback
+        // parser always runs on an isolated stack, even for a small crate.
+        let index = if files.len() <= 32 {
+            Index::parse_workspace(files, reuse, features, false, true)?
+        } else {
+            std::thread::scope(|scope| {
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, || {
+                        Index::parse_workspace(files, reuse, features, false, false)
+                    })
+                    .map_err(|_| Error::Unavailable)?
+                    .join()
+                    .map_err(|_| Error::Unavailable)?
+            })?
         };
-        let name = m
-            .get("lib")
-            .and_then(|l| l.get("name"))
-            .or_else(|| m.get("package")?.get("name"))
-            .and_then(|n| n.as_str());
-        if name.map(|n| n.replace('-', "_")).as_ref() != Some(&self.library)
-            || features.target.as_ref().is_some_and(|t| {
-                m.get("package")
-                    .and_then(|v| v.get("name"))
-                    .and_then(|v| v.as_str())
-                    != Some(t.package.as_str())
-            })
-            || crate::tauri::supported(m)
-            || m.get("lib").and_then(|l| l.get("path")).is_some()
-        {
-            return Ok(seed);
+        Ok(Arc::new(index))
+    }
+
+    pub(crate) fn leaf(
+        &self,
+        context: &Index,
+        files: &Files,
+        file: &str,
+        module: &str,
+        base: &str,
+        c: &Cancellation,
+    ) -> Result<Option<Arc<Index>>> {
+        if c.cancelled() {
+            return Err(Error::Cancelled);
         }
-        let root = url::Url::parse(&self.root).map_err(|_| Error::Invalid)?;
-        let mut pending = vec!["src/lib.rs".to_owned()];
-        while let Some(path) = pending.pop() {
-            if c.cancelled() {
-                return Err(Error::Cancelled);
+        // A root library's target selection cannot be applied to another
+        // package or its binary. Retain the original parser in that case.
+        if context.configured_target != context.features.target.is_some() {
+            return Ok(None);
+        }
+        let uri = if file
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/_.-".contains(&b))
+        {
+            format!("{}{file}", self.root)
+        } else {
+            url::Url::parse(&self.root)
+                .and_then(|root| root.join(file))
+                .map_err(|_| Error::Invalid)?
+                .into()
+        };
+        let Some(mut part) = self.read::<Option<Index>>(&uri, c, |nav, _| nav)? else {
+            return Ok(None);
+        };
+        if part.filename.as_ref() != file
+            || part.module != "@"
+            || part.configured_target != context.configured_target
+        {
+            return Err(Error::Invalid);
+        }
+        let text = &files[file];
+        part.features = context.features.clone();
+        part.source = Some(text.clone());
+        part.lines = std::iter::once(0)
+            .chain(text.match_indices('\n').map(|(i, _)| i + 1))
+            .collect();
+        part.module = module.into();
+        part.base = base.into();
+        part.tauri = context.tauri;
+        if !part.tauri {
+            for row in &mut part.refs.rows {
+                if row.kind == crate::Kind::Managed {
+                    row.kind = crate::Kind::Candidate;
+                }
             }
-            if seed.parts.contains_key(&path) {
-                continue;
+        }
+        let bind = |s: &str| {
+            let Some(rest) = s.strip_prefix('@') else {
+                return s.to_owned();
+            };
+            match rest.split_once('|') {
+                Some(("", path)) => Index::qualify(module, path),
+                Some((nested, path)) => Index::qualify(&format!("{module}{nested}"), path),
+                None => format!("{module}{rest}"),
             }
-            let Some(text) = files.get(&path) else {
-                continue;
-            };
-            let uri = root.join(&path).map_err(|_| Error::Invalid)?.to_string();
-            let Some(mut part) = self.read::<Option<Index>>(&uri, c, |nav, _| nav)? else {
-                continue;
-            };
-            part.features = features.clone();
-            part.source = Some(text.clone());
-            part.lines = std::iter::once(0)
-                .chain(text.match_indices('\n').map(|(i, _)| i + 1))
+        };
+        for d in &mut part.defs {
+            d.file = part.filename.clone();
+            d.path = bind(&d.path)
+        }
+        for name in &mut part.refs.names {
+            *name = bind(name).into_boxed_str()
+        }
+        if let Some(rel) = &mut part.relations {
+            rel.private = rel.private.iter().map(|s| bind(s).into()).collect();
+            rel.conditional = rel.conditional.iter().map(|s| bind(s)).collect();
+            rel.uncertain_imports = rel.uncertain_imports.iter().map(|s| bind(s)).collect();
+            for (_, name) in &mut rel.type_uses {
+                *name = bind(name)
+            }
+            for (name, def) in &mut rel.implementations {
+                *name = bind(name);
+                def.file = part.filename.clone();
+                def.path = bind(&def.path)
+            }
+            for (owner, path, _, _) in &mut rel.globs {
+                *owner = bind(owner);
+                *path = bind(path)
+            }
+            rel.aliases = rel
+                .aliases
+                .iter()
+                .map(|(k, v)| (bind(k), v.iter().map(|x| bind(x)).collect()))
                 .collect();
-            if let Some(rel) = &mut part.relations {
-                rel.children.retain_mut(|(file, _, base)| {
-                    let nested = format!("{base}/mod.rs");
-                    match (files.contains_key(file), files.contains_key(&nested)) {
-                        (false, true) => *file = nested,
-                        (true, false) => {}
+            rel.children.retain_mut(|(path, sub, dir)| {
+                let inline = dir.as_str();
+                let parent = if !path.is_empty() && inline.is_empty() {
+                    file.rsplit_once('/').map_or("", |p| p.0)
+                } else {
+                    base
+                };
+                *dir = crate::join(parent, inline);
+                *sub = bind(sub);
+                if path.is_empty() {
+                    let flat = format!("{dir}.rs");
+                    let nested = crate::join(dir, "mod.rs");
+                    *path = match (files.contains_key(&flat), files.contains_key(&nested)) {
+                        (true, false) => flat,
+                        (false, true) => nested,
                         _ => {
                             part.incomplete = true;
                             return false;
                         }
-                    }
-                    pending.push(file.clone());
-                    true
-                });
-            }
-            seed.parts.insert(path, Arc::new(part));
+                    };
+                } else {
+                    *path = crate::join(dir, path);
+                    *dir = path.rsplit_once('/').map_or("", |p| p.0).into();
+                }
+                true
+            });
         }
-        Ok(seed)
+        Ok(Some(Arc::new(part)))
     }
 }

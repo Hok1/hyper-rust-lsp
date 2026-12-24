@@ -83,7 +83,6 @@ impl Model {
 
 pub(in crate::core) fn extract(
     workspace: &str,
-    library: &str,
     file: &str,
     uri: &str,
     text: &str,
@@ -124,32 +123,23 @@ pub(in crate::core) fn extract(
             let mut guard = bounded::Unsupported::default();
             guard.visit_file(&ast);
             let mut dirs = Vec::new();
-            if bounded::modules(base, &ast.items, &mut dirs, MAX_ROWS).is_ok() {
-                if !guard.conditional {
-                    children = Some(dirs.clone())
-                }
-                // Do not bind path overrides or conditional modules to a guessed file.
-                if !guard.path_override && file.starts_with("src/") {
-                    let module = format!("{library}{suffix}");
-                    let mut index = Index {
-                        configured_target: features.target.is_some(),
-                        features: Arc::new(features.clone()),
-                        module: module.clone(),
-                        base: base.into(),
-                        filename: file.into(),
-                        ..Index::default()
-                    };
-                    // Record unresolved module choices. The query binds flat vs mod.rs
-                    // against its authorized file set, never against the extractor's disk.
-                    let candidates: Files = dirs
-                        .into_iter()
-                        .map(|s| (format!("{s}.rs"), Arc::from("")))
-                        .collect();
-                    index.analyze(&candidates, file, &module, base, ast);
-                    index.refs.finish();
-                    leaf = Some(index);
-                }
+            if !guard.conditional && bounded::modules(base, &ast.items, &mut dirs, MAX_ROWS).is_ok()
+            {
+                children = Some(dirs);
             }
+            // Compute structural Tauri evidence once. The live manifest must
+            // still authorize it or every managed call becomes a candidate.
+            let mut index = Index {
+                module: "@".into(),
+                tauri: true,
+                configured_target: features.target.is_some(),
+                features: Arc::new(features.clone()),
+                filename: file.into(),
+                ..Index::default()
+            };
+            index.analyze(&Files::new(), file, "@", "", ast);
+            index.refs.finish();
+            leaf = Some(index);
         } else {
             model.gap = true
         }

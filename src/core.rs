@@ -8,7 +8,7 @@ use hyper_lsp_core::{
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
 
-mod shared;
+pub(crate) mod shared;
 pub use shared::SharedRust;
 pub struct RustProvider {
     shared: Option<shared::Connection>,
@@ -157,12 +157,11 @@ impl RustProvider {
             return Err(Error::Missing);
         }
         if let Some(connection) = &self.shared {
-            let manifest = files.get("Cargo.toml").and_then(|s| toml::from_str(s).ok());
-            let seed = connection.seed(&files, manifest.as_ref(), &b.engine.features, c)?;
+            let index = connection.index(&files, &b.engine.features, c)?;
             if h.revision() != r.revision {
                 return Err(Error::Stale);
             }
-            b.engine.bind_shared(files, r.revision, &seed, manifest);
+            b.engine.bind_shared(files, r.revision, index);
         } else {
             b.engine.bind_snapshot(files, r.revision);
         }

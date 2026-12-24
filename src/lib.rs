@@ -54,6 +54,7 @@ impl Kind {
 }
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Symbol {
+    #[serde(skip)]
     file: Arc<str>,
     path: String,
     kind: Kind,
@@ -78,6 +79,7 @@ struct Occurrences {
     rows: Vec<Occurrence>,
     names: Vec<Box<str>>,
     // Only populated while parsing. Dropped before publishing the file index.
+    #[serde(skip)]
     ids: std::collections::HashMap<String, u32>,
 }
 impl Occurrences {
@@ -119,7 +121,9 @@ struct Index {
     isolate_misses: bool,
     relations: Option<Box<Relations>>,
     incomplete: bool,
+    #[serde(skip)]
     missing_dependencies: bool,
+    #[serde(skip)]
     tauri: bool,
     configured_target: bool,
     refs: Occurrences,
@@ -136,6 +140,7 @@ struct Index {
     source: Option<Arc<str>>,
     filename: Arc<str>,
     module: String,
+    #[serde(skip)]
     base: String,
     #[serde(skip)]
     lines: Vec<usize>,
@@ -182,6 +187,15 @@ fn join(base: &str, name: &str) -> String {
     parts.join("/")
 }
 type Files = Map<String, std::sync::Arc<str>>;
+#[derive(Clone, Copy)]
+enum Reuse<'a> {
+    Local(Option<&'a Index>),
+    Shared(
+        &'a core::shared::Connection,
+        &'a hyper_lsp_core::Cancellation,
+    ),
+}
+
 impl Index {
     fn build(files: &Files, previous: Option<&Index>, features: &Arc<Features>) -> Arc<Self> {
         Self::build_with_workers(files, previous, features, false)
@@ -199,10 +213,12 @@ impl Index {
                 .name("rust-parser".into())
                 .stack_size(8 * 1024 * 1024)
                 .spawn_scoped(scope, || {
-                    Self::parse_workspace(files, previous, features, parallel, None)
+                    Self::parse_workspace(files, Reuse::Local(previous), features, parallel, false)
+                        .ok()
                 })
                 .ok()
                 .and_then(|worker| worker.join().ok())
+                .flatten()
                 .unwrap_or_else(|| Self {
                     incomplete: true,
                     ..Self::default()
@@ -211,22 +227,22 @@ impl Index {
     }
     fn parse_workspace(
         files: &Files,
-        previous: Option<&Index>,
+        previous: Reuse<'_>,
         features: &Arc<Features>,
         parallel: bool,
-        prepared_manifest: Option<toml::Value>,
-    ) -> Self {
+        isolate_misses: bool,
+    ) -> hyper_lsp_core::Result<Self> {
         use std::borrow::Cow;
         let mut idx = Self {
-            isolate_misses: prepared_manifest.is_some(),
+            isolate_misses,
             features: features.clone(),
             ..Default::default()
         };
-        let workspace = prepared_manifest.or_else(|| {
+        let workspace = {
             files
                 .get("Cargo.toml")
                 .and_then(|s| toml::from_str::<toml::Value>(s).ok())
-        });
+        };
         let mut packages = Map::new();
         for (file, text) in files
             .iter()
@@ -360,7 +376,7 @@ impl Index {
                                 .and_then(toml::Value::as_str)
                                 == Some(t.package.as_str())
                     });
-                idx.attach(files, &file, &root, base, previous, parallel);
+                idx.attach(files, &file, &root, base, previous, parallel)?;
             }
         }
         idx.incomplete |= idx.parts.is_empty();
@@ -372,7 +388,7 @@ impl Index {
         idx.by_path
             .sort_by(|(a, i), (b, j)| a.defs[*i].path.cmp(&b.defs[*j].path));
         if idx.relations().globs.is_empty() {
-            return idx;
+            return Ok(idx);
         }
         let names: BTreeSet<_> = idx
             .definitions()
@@ -413,7 +429,7 @@ impl Index {
                 }
             }
         }
-        idx
+        Ok(idx)
     }
     fn definitions(&self) -> impl Iterator<Item = &Symbol> {
         self.parts.values().flat_map(|part| &part.defs)
@@ -424,18 +440,23 @@ impl Index {
         file: &str,
         module: &str,
         base: &str,
-        previous: Option<&Index>,
+        previous: Reuse<'_>,
         parallel: bool,
-    ) {
+    ) -> hyper_lsp_core::Result<()> {
         if self.parts.contains_key(file) {
             self.incomplete = true;
-            return;
+            return Ok(());
         }
         if !files.contains_key(file) {
             self.incomplete = true;
-            return;
+            return Ok(());
         }
-        let part = self.prepare(files, file, module, base, previous);
+        let part = match previous {
+            Reuse::Local(index) => self.prepare(files, file, module, base, index),
+            Reuse::Shared(source, c) => source
+                .leaf(self, files, file, module, base, c)?
+                .unwrap_or_else(|| self.prepare(files, file, module, base, None)),
+        };
         self.incomplete |= part.incomplete;
         self.relations_mut()
             .private
@@ -514,14 +535,15 @@ impl Index {
             });
             if let Some(cache) = prepared {
                 for (path, sub, dir) in children {
-                    self.attach(files, path, sub, dir, Some(&cache), false)
+                    self.attach(files, path, sub, dir, Reuse::Local(Some(&cache)), false)?
                 }
-                return;
+                return Ok(());
             }
         }
         for (path, sub, dir) in children {
-            self.attach(files, path, sub, dir, previous, false)
+            self.attach(files, path, sub, dir, previous, false)?
         }
+        Ok(())
     }
     fn prepare(
         &self,
@@ -798,6 +820,13 @@ impl Index {
                 ),
                 Item::Mod(m) => {
                     let sub = format!("{module}::{}", m.ident);
+                    if m.attrs
+                        .iter()
+                        .any(|a| a.path().is_ident("cfg") || a.path().is_ident("cfg_attr"))
+                    {
+                        self.relations_mut().conditional.insert(sub.clone());
+                        self.incomplete = true;
+                    }
                     let dir = join(base, &m.ident.to_string());
                     if let Some((_, list)) = &m.content {
                         self.items(files, file, &sub, &dir, list)
@@ -809,6 +838,20 @@ impl Index {
                             && let syn::Lit::Str(s) = &l.lit
                             && !s.value().starts_with('/')
                         {
+                            if self.module == "@" {
+                                if s.value().is_empty()
+                                    || s.value().contains(['\\', ':', '?', '#', '%'])
+                                {
+                                    self.incomplete = true;
+                                } else {
+                                    self.relations_mut().children.push((
+                                        s.value(),
+                                        sub,
+                                        base.into(),
+                                    ));
+                                }
+                                continue;
+                            }
                             let path = join(parent, &s.value());
                             if files.contains_key(&path) {
                                 self.relations_mut().children.push((
@@ -821,6 +864,12 @@ impl Index {
                         }
                         self.incomplete = true;
                     } else {
+                        if self.module == "@" {
+                            self.relations_mut()
+                                .children
+                                .push((String::new(), sub, dir));
+                            continue;
+                        }
                         let choices = [format!("{dir}.rs"), join(&dir, "mod.rs")];
                         let mut found = choices.iter().filter(|p| files.contains_key(*p));
                         if let (Some(path), None) = (found.next(), found.next()) {
@@ -896,6 +945,14 @@ impl Index {
             .push(path);
     }
     fn path(&self, module: &str, name: &str) -> String {
+        // Neither @ nor | can occur in a Rust identifier. Keep relative paths
+        // unresolved in file facts until Cargo has supplied the real parent.
+        if self.module == "@" {
+            return format!("{module}|{name}");
+        }
+        Self::qualify(module, name)
+    }
+    fn qualify(module: &str, name: &str) -> String {
         let mut base = module;
         let mut rest = name;
         while let Some((head, tail)) = rest.split_once("::") {
@@ -1116,6 +1173,13 @@ impl Index {
         })
     }
     fn uncertain(&self, d: &Symbol, file: &str, text: &str, p: &Value) -> bool {
+        let mut parent = d.path.as_str();
+        while let Some((prefix, _)) = parent.rsplit_once("::") {
+            if self.relations().conditional.contains(prefix) {
+                return true;
+            }
+            parent = prefix;
+        }
         self.relations().conditional.contains(&d.path)
             && self.guard(&d.file, d.start).is_none_or(|g| {
                 self.offset_at(file, text, p)
