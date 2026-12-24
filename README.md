@@ -1,27 +1,68 @@
 # hyper-rust-lsp
 
-Lightweight Rust language server for Cargo workspaces, traits and cross-crate navigation.
+离线 Rust 导航原型，提供 Rust 库、CLI 和单根 stdio 服务。当前版本 0.1.0。遵循 [H1](docs/contract.md)，已链接 [锁定版本的 Core](docs/CORE_REVISION)。见 [发布和体积测量](docs/release.md)。
 
-**Rust 代码导航 · 设计阶段**。当前仅包含开发规范、H1 契约草案和测试样例，尚无可安装的实现或已发布的 crate。
+## 构建与验证
 
-## 开发入口
+本地验证使用 Rust 1.97.1、edition 2024。在本仓根目录执行。首次环境需要预先通过 `cargo fetch --locked` 准备开发依赖。不要在被分析项目或夹具目录运行 Cargo。
 
-1. 阅读[本仓开发任务书](docs/agents/rust.md)和 [Agent 工作说明](AGENTS.md)，确认本仓边界。
-2. 对照[公共契约](docs/contract.md)和 [JSON 样例](docs/fixtures.json)建立首个可重复测试。
-3. 按[验收标准](docs/acceptance.md)报告性能、正确性和未支持项，按[协作手册](docs/README.md)的模板交接。
+~~~sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings
+cargo test --workspace --locked --offline
+cargo build --release --locked --offline --lib --bins --example probe
+cargo run --release --locked --offline --example probe
+~~~
 
-## 首个里程碑
+~~~sh
+target/release/hyper-rust-lsp --version
+target/release/hyper-rust-lsp index --root fixtures/pair --json
+target/release/hyper-rust-lsp --stdio
+~~~
 
-静态解析 Cargo 工作区和模块路径，支持跨 crate 的定义、Trait 与 impl 关系。
+stdio 以 Content-Length 帧收发 JSON-RPC 2.0。初始化传本地 file URI 作为 rootUri。支持全文同步、保存后重新读取已知文件、关闭与停机。仅发送可确认的导航结果。协议端到端示例见 [process.rs](tests/process.rs)。
 
-交付双 crate 夹具，包含重命名导入、两个 Trait 实现和条件编译歧义。验证不会执行 build.rs。
+### Windows 上复现跨 crate 跳转
 
-## 跨仓协作
+在仓库根目录运行以下 PowerShell，将 [请求](fixtures/request.json) 中的虚拟 URI 换成实际绝对 URI。
 
-本仓包含 [Core H1 草案快照](https://github.com/Hok1/hyper-lsp-core/tree/dd485a0ed70c4c8e945548fe229ffcf9d77cb7b5/docs)。该提交仅含文档，不能作为 Cargo 依赖。公共接口变更先向 Core 提案，待 G0 提供可编译提交后再锁定具体版本。
+~~~powershell
+$q = Get-Content -Raw fixtures/request.json | ConvertFrom-Json
+$q.document.uri = ([uri](Resolve-Path fixtures/pair/app/src/main.rs).Path).AbsoluteUri
+[IO.File]::WriteAllText((Join-Path $PWD 'target/request.json'), ($q | ConvertTo-Json -Depth 8))
+./target/release/hyper-rust-lsp.exe query --root fixtures/pair --request target/request.json --json
+~~~
 
-本仓可独立开发和测试。标准协议、嵌入式使用和离线运行的职责见[协作边界](docs/README.md)。不要依赖其他仓库的浮动分支。
+预期返回 api/src/model.rs 的 Render，UTF-16 零基区间 [0:10, 0:16)。更换 operation 为 implementation 后依次返回 app/src/main.rs 的 A [3:15, 3:16) 和 B [5:15, 5:16)。在 [8:13] 查询 platform 时保留两个条件分支。夹具 app/build.rs 刻意包含 panic，分析器只静态读取文件。
 
-## License
+### 嵌入入口
 
-[MIT](LICENSE)
+当前锁定 Core ac5c76a。Q68–70 使用同一 RustProvider 的 [Hosted 结构和关系接口](docs/hosted-rust.md)，包括离线源码准备、预算与回退说明。
+
+宿主已核实唯一目标配置时可用 `core::create_provider_with_targets`。未知、多目标或来源不可信时请使用默认入口。
+
+Core 宿主调用 `hyper_rust_lsp::core::create_provider(host, root)`，传入 `Arc<dyn HostServices>` 和以斜杠结尾的规范 file URI。见 [嵌入测试](tests/core.rs)。
+
+独立模式的[可运行示例](examples/probe.rs) 将相对路径与 UTF-8 内容交给 `create_provider(root_uri, workspace_id, files)`。初始 revision 和文档版本为 1。通过 query 或 query_with 查询，后者接受 AtomicBool。apply 写会话覆盖，confirm_save 仅接受宿主确认的磁盘内容，close 撤销指定覆盖，release 回收会话。只允许宿主提供已授权的文件。独立模式跳过符号链接、target、.git、node_modules。默认输入预算为 20,000,000 字节，含路径，独立扫描另计每文件开销。
+
+| 操作 | 当前范围 |
+|---|---|
+| definition / implementation | 路径依赖、mod、别名、显式重导出、Trait 和部分泛型及局部接收者 |
+| references | 静态路径和可解析的方法调用，显式指定 includeDeclaration |
+| typeDefinition / hover | 可解析类型声明、纯文本种类和限定名 |
+| documentSymbol / workspaceSymbol | 声明列表和名称子串搜索 |
+| routes | unsupported |
+
+
+- 同一 Provider 内共享未变化文件的不可变记录。用 `replace_files(revision, files)` 传入宿主确认的整份授权快照，可处理新增、删除、改名和清单变化。关闭前保留会话草稿。stdio 消费客户端 workspace/didChangeWatchedFiles，不创建独立监听器。
+- `set_features(crate_name, active)` 接受已解析的活动 feature 列表。支持 feature 的 all、any、not 组合。未知平台条件保留歧义。传入库 crate 名，含连字符的包名默认换成下划线。
+- `attach_dependency(owner, alias, root_uri, files)` 仅接收宿主显式提供的授权只读源码。可为显式依赖路径和带 Cargo 清单的标准库源码提供定义及类型声明查找。用 `detach_dependency(owner, alias)` 卸载。依赖不参加普通符号搜索或工作区引用。
+
+## 使用限制
+
+- 只分析支持的 Cargo 入口及静态语法。复杂泛型、局部作用域、可见性、同名 crate、通配导入、宏展开和 cfg 组合尚不完整，可能漏查或错跳。未知依赖和解析失败可返回 partial。禁止把小样本命中率外推到真实工程。
+- 不下载依赖，不执行构建脚本、过程宏或目标程序，不启动 rust-analyzer。未授权的依赖和标准库保持离线缺失。当前不会自动解析 sysroot、Cargo.lock 或传递 feature 开关。
+- 未实现持久化。嵌入入口使用 Core 共享输入租约。源码预算不能限制全部堆分配。stdio 支持排队和查询取消，检查点在查询及分页边界，不能中断单文件解析。标准结果聚合超过 10,000 项要求缩小查询，暂未协商扩展候选。H1 库支持分页，游标过期须重查第一页。
+- [依赖许可清单](docs/dependencies.md) · [MIT](LICENSE)
+
+宿主按文件分批前可使用 [常规单包模块预选](src/bounded.rs)。

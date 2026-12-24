@@ -1,0 +1,18 @@
+[package]
+name="hyper-rust-lsp"
+version="0.1.0"
+edition="2024"
+license="MIT"
+publish=false
+[features]
+default = ["syn/default"]
+serial-init = []
+
+[dependencies]
+syn={version="2",default-features=false,features=["full","visit","parsing","printing","proc-macro"]}
+proc-macro2={version="1",features=["span-locations"]}
+serde_json="1"
+toml={version="0.9",default-features=false,features=["parse","serde","std"]}
+url="2"
+percent-encoding="2"
+hyper-lsp-core = { git = "https://github.com/Hok1/hyper-lsp-core", rev = "ac5c76afda7f66d0abe32e25f8e9d35a874f4aac", default-features = false }

@@ -1,0 +1,1514 @@
+mod bounded;
+pub use bounded::bounded_crate;
+mod adapter;
+mod config;
+pub mod core;
+mod tauri;
+pub use adapter::*;
+use config::Features;
+use std::collections::{BTreeMap as Map, BTreeSet};
+
+use serde_json::{Value, json};
+use std::sync::Arc;
+use syn::{Item, UseTree};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Struct,
+    Field,
+    Enum,
+    Variant,
+    Type,
+    Macro,
+    Constant,
+    Method,
+    Impl,
+    Function,
+    Trait,
+    Managed,
+    Inherent,
+    Candidate,
+    Reference,
+}
+impl Kind {
+    fn is_type(self) -> bool {
+        matches!(self, Self::Trait | Self::Struct | Self::Enum | Self::Type)
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::Struct => "struct",
+            Self::Field => "field",
+            Self::Enum => "enum",
+            Self::Variant => "variant",
+            Self::Type => "type",
+            Self::Macro => "macro",
+            Self::Constant => "constant",
+            Self::Method | Self::Inherent => "method",
+            Self::Impl => "impl",
+            Self::Function => "function",
+            Self::Trait => "trait",
+            Self::Candidate => "candidate",
+            Self::Reference | Self::Managed => "reference",
+        }
+    }
+}
+#[derive(Clone)]
+struct Symbol {
+    file: Arc<str>,
+    path: String,
+    kind: Kind,
+    start: usize,
+    end: usize,
+}
+// File identity is implicit. Each qualified path is stored only once per file.
+struct Occurrence {
+    start: u32,
+    end: u32,
+    path: u32,
+    kind: Kind,
+}
+impl Occurrence {
+    fn contains(&self, offset: usize) -> bool {
+        (self.start as usize..self.end as usize).contains(&offset)
+    }
+}
+#[derive(Default)]
+struct Occurrences {
+    rows: Vec<Occurrence>,
+    names: Vec<Box<str>>,
+    // Only populated while parsing. Dropped before publishing the file index.
+    ids: std::collections::HashMap<String, u32>,
+}
+impl Occurrences {
+    fn add(&mut self, range: std::ops::Range<usize>, path: String, kind: Kind) {
+        let next = self.ids.len() as u32;
+        let id = *self.ids.entry(path).or_insert(next);
+        self.rows.push(Occurrence {
+            start: range.start as u32,
+            end: range.end as u32,
+            path: id,
+            kind,
+        });
+    }
+    fn finish(&mut self) {
+        let mut paths: Vec<_> = std::mem::take(&mut self.ids).into_iter().collect();
+        paths.sort_unstable_by_key(|(_, i)| *i);
+        self.names = paths.into_iter().map(|(s, _)| s.into_boxed_str()).collect();
+        self.rows.sort_unstable_by_key(|r| r.start);
+        self.rows.shrink_to_fit();
+    }
+    // Rows are identifier spans. Duplicate starts represent multiple bindings.
+    fn at(&self, offset: usize) -> impl Iterator<Item = (&Occurrence, &str)> {
+        let end = self.rows.partition_point(|r| r.start as usize <= offset);
+        self.rows[..end]
+            .iter()
+            .rev()
+            .take_while(move |r| r.contains(offset))
+            .map(|r| (r, self.names[r.path as usize].as_ref()))
+    }
+    fn iter(&self) -> impl Iterator<Item = (&Occurrence, &str)> {
+        self.rows
+            .iter()
+            .map(|r| (r, self.names[r.path as usize].as_ref()))
+    }
+}
+#[derive(Default)]
+struct Index {
+    relations: Option<Box<Relations>>,
+    incomplete: bool,
+    missing_dependencies: bool,
+    tauri: bool,
+    configured_target: bool,
+    refs: Occurrences,
+
+    defs: Vec<Symbol>,
+    // Sorted handles borrow names from immutable file indexes, preserving source order for ties.
+    by_path: Vec<(Arc<Index>, usize)>,
+    features: Arc<Features>,
+    parts: Map<String, Arc<Index>>,
+    source: Option<Arc<str>>,
+    filename: Arc<str>,
+    module: String,
+    base: String,
+    lines: Vec<usize>,
+}
+// Most leaf files do not need import, cfg or implementation tables.
+#[derive(Default)]
+struct Relations {
+    private: BTreeSet<Arc<str>>,
+    type_uses: Vec<(std::ops::Range<usize>, String)>,
+    conditional: BTreeSet<String>,
+    conditional_impls: BTreeSet<usize>,
+    guards: Map<String, Vec<(std::ops::Range<usize>, String)>>,
+    implementations: Vec<(String, Symbol)>,
+    uncertain_imports: BTreeSet<String>,
+    unresolved_globs: BTreeSet<String>,
+    globs: Vec<(String, String, bool, bool)>,
+    aliases: Map<String, Vec<String>>,
+    children: Vec<(String, String, String)>,
+}
+impl Index {
+    fn relations(&self) -> &Relations {
+        static EMPTY: std::sync::LazyLock<Relations> = std::sync::LazyLock::new(Relations::default);
+        self.relations.as_deref().unwrap_or(&EMPTY)
+    }
+    fn relations_mut(&mut self) -> &mut Relations {
+        self.relations.get_or_insert_with(Default::default)
+    }
+}
+fn join(base: &str, name: &str) -> String {
+    let mut parts: Vec<_> = base.split('/').filter(|s| !s.is_empty()).collect();
+    for s in name.split('/') {
+        match s {
+            "." | "" => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return "!".into();
+                }
+            }
+            _ => parts.push(s),
+        }
+    }
+    parts.join("/")
+}
+type Files = Map<String, std::sync::Arc<str>>;
+impl Index {
+    fn build(files: &Files, previous: Option<&Index>, features: &Arc<Features>) -> Arc<Self> {
+        Self::build_with_workers(files, previous, features, false)
+    }
+    fn build_with_workers(
+        files: &Files,
+        previous: Option<&Index>,
+        features: &Arc<Features>,
+        parallel: bool,
+    ) -> Arc<Self> {
+        // proc_macro2 keeps all source locations in thread-local storage.
+        // A scoped parser drops that storage without invalidating host spans.
+        Arc::new(std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("rust-parser".into())
+                .stack_size(8 * 1024 * 1024)
+                .spawn_scoped(scope, || {
+                    Self::parse_workspace(files, previous, features, parallel)
+                })
+                .ok()
+                .and_then(|worker| worker.join().ok())
+                .unwrap_or_else(|| Self {
+                    incomplete: true,
+                    ..Self::default()
+                })
+        }))
+    }
+    fn parse_workspace(
+        files: &Files,
+        previous: Option<&Index>,
+        features: &Arc<Features>,
+        parallel: bool,
+    ) -> Self {
+        let mut idx = Self {
+            features: features.clone(),
+            ..Default::default()
+        };
+        let mut packages = Map::new();
+        for (file, text) in files
+            .iter()
+            .filter(|(f, _)| f.as_str() == "Cargo.toml" || f.ends_with("/Cargo.toml"))
+        {
+            let Ok(m) = toml::from_str::<toml::Value>(text) else {
+                idx.incomplete = true;
+                continue;
+            };
+            let Some(n) = m
+                .get("package")
+                .and_then(|p| p.get("name"))
+                .and_then(|v| v.as_str())
+            else {
+                continue;
+            };
+            let name = m
+                .get("lib")
+                .and_then(|l| l.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(n)
+                .replace('-', "_");
+            packages.insert(
+                file.trim_end_matches("Cargo.toml")
+                    .trim_end_matches('/')
+                    .to_owned(),
+                (name, m),
+            );
+        }
+        let workspace = files
+            .get("Cargo.toml")
+            .and_then(|s| toml::from_str::<toml::Value>(s).ok());
+        let members = workspace
+            .as_ref()
+            .and_then(|m| m.get("workspace")?.get("members")?.as_array());
+        let dependency_dir = |dir: &str, alias: &str, entry: &toml::Value| -> Option<String> {
+            if entry.get("workspace").and_then(|v| v.as_bool()) == Some(true) {
+                let shared = workspace
+                    .as_ref()?
+                    .get("workspace")?
+                    .get("dependencies")?
+                    .get(alias)?;
+                Some(join("", shared.get("path")?.as_str()?))
+            } else {
+                Some(join(dir, entry.get("path")?.as_str()?))
+            }
+        };
+        let mut pending: Vec<_> = packages
+            .keys()
+            .filter(|dir| {
+                dir.is_empty()
+                    || members.is_some_and(|list| {
+                        list.iter().filter_map(|v| v.as_str()).any(|s| {
+                            s == *dir || s.strip_suffix('*').is_some_and(|p| dir.starts_with(p))
+                        })
+                    })
+            })
+            .cloned()
+            .collect();
+        let mut seen = BTreeSet::new();
+        while let Some(dir) = pending.pop() {
+            if !seen.insert(dir.clone()) {
+                continue;
+            }
+            if let Some(deps) = packages[&dir]
+                .1
+                .get("dependencies")
+                .and_then(|v| v.as_table())
+            {
+                for (alias, dep) in deps {
+                    if let Some(target) = dependency_dir(&dir, alias, dep)
+                        && packages.contains_key(&target)
+                    {
+                        pending.push(target)
+                    }
+                }
+            }
+        }
+        for (dir, (name, m)) in &packages {
+            if !seen.contains(dir) {
+                continue;
+            }
+            for entry in ["lib", "main"] {
+                let path = if entry == "lib" {
+                    m.get("lib")
+                        .and_then(|v| v.get("path"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("src/lib.rs")
+                } else {
+                    "src/main.rs"
+                };
+                let file = join(dir, path);
+                if !files.contains_key(&file) {
+                    continue;
+                }
+                let root = if entry == "main" {
+                    format!("{name}#bin")
+                } else {
+                    name.clone()
+                };
+                if entry == "main" {
+                    idx.relations_mut()
+                        .aliases
+                        .insert(format!("{root}::{name}"), vec![name.clone()]);
+                }
+                if let Some(deps) = m.get("dependencies").and_then(|v| v.as_table()) {
+                    for (alias, d) in deps {
+                        if let Some((target, _)) =
+                            dependency_dir(dir, alias, d).and_then(|p| packages.get(&p))
+                        {
+                            idx.relations_mut().aliases.insert(
+                                format!("{root}::{}", alias.replace('-', "_")),
+                                vec![target.clone()],
+                            );
+                        } else {
+                            idx.missing_dependencies = true
+                        }
+                    }
+                }
+                let base = file.rsplit_once('/').map_or("", |p| p.0);
+                idx.tauri = tauri::supported(m)
+                    && workspace.as_ref().is_none_or(|v| v.get("patch").is_none());
+                idx.configured_target = entry == "lib"
+                    && dir.is_empty()
+                    && features.target.as_ref().is_some_and(|t| {
+                        t.library == *name
+                            && m.get("package")
+                                .and_then(|p| p.get("name"))
+                                .and_then(toml::Value::as_str)
+                                == Some(t.package.as_str())
+                    });
+                idx.attach(files, &file, &root, base, previous, parallel);
+            }
+        }
+        idx.incomplete |= idx.parts.is_empty();
+        idx.by_path = idx
+            .parts
+            .values()
+            .flat_map(|part| (0..part.defs.len()).map(move |id| (part.clone(), id)))
+            .collect();
+        idx.by_path
+            .sort_by(|(a, i), (b, j)| a.defs[*i].path.cmp(&b.defs[*j].path));
+        if idx.relations().globs.is_empty() {
+            return idx;
+        }
+        let names: BTreeSet<_> = idx
+            .definitions()
+            .map(|d| d.path.clone())
+            .chain(idx.relations().aliases.keys().cloned())
+            .collect();
+        let globs = std::mem::take(&mut idx.relations_mut().globs);
+        // Mark competing scopes before expanding any wildcard, independent of use order.
+        for (module, prefix, _, _) in &globs {
+            if !names
+                .range(prefix.clone()..)
+                .next()
+                .is_some_and(|s| s.starts_with(prefix))
+            {
+                idx.relations_mut().unresolved_globs.insert(module.clone());
+            }
+        }
+        for (module, prefix, public, conditional) in globs {
+            let uncertain = conditional || idx.relations().unresolved_globs.contains(&module);
+            for target in names
+                .range(prefix.clone()..)
+                .take_while(|s| s.starts_with(&prefix))
+            {
+                let name = &target[prefix.len()..];
+                let alias = format!("{module}::{name}");
+                if !name.contains("::") && !names.contains(&alias) {
+                    if uncertain {
+                        idx.relations_mut().uncertain_imports.insert(alias.clone());
+                    }
+                    if !public {
+                        idx.relations_mut().private.insert(alias.as_str().into());
+                    }
+                    idx.relations_mut()
+                        .aliases
+                        .entry(alias)
+                        .or_default()
+                        .push(target.clone());
+                }
+            }
+        }
+        idx
+    }
+    fn definitions(&self) -> impl Iterator<Item = &Symbol> {
+        self.parts.values().flat_map(|part| &part.defs)
+    }
+    fn attach(
+        &mut self,
+        files: &Files,
+        file: &str,
+        module: &str,
+        base: &str,
+        previous: Option<&Index>,
+        parallel: bool,
+    ) {
+        if self.parts.contains_key(file) {
+            self.incomplete = true;
+            return;
+        }
+        if !files.contains_key(file) {
+            self.incomplete = true;
+            return;
+        }
+        let part = self.prepare(files, file, module, base, previous);
+        self.incomplete |= part.incomplete;
+        self.relations_mut()
+            .private
+            .extend(part.relations().private.iter().cloned());
+        self.relations_mut()
+            .conditional
+            .extend(part.relations().conditional.iter().cloned());
+        self.relations_mut()
+            .uncertain_imports
+            .extend(part.relations().uncertain_imports.iter().cloned());
+        self.relations_mut()
+            .globs
+            .extend(part.relations().globs.iter().cloned());
+        for (name, values) in &part.relations().aliases {
+            self.relations_mut()
+                .aliases
+                .entry(name.clone())
+                .or_default()
+                .extend(values.iter().cloned());
+        }
+        self.parts.insert(file.into(), part.clone());
+        let children = &part.relations().children;
+        // Standalone cold start only. Prepare independent siblings, then publish in
+        // declaration order through the normal duplicate and cycle checks.
+        if parallel
+            && (4..=128).contains(&children.len())
+            && children
+                .iter()
+                .all(|(p, _, _)| files.get(p).is_some_and(|s| s.len() <= 96 * 1024))
+            && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
+            && children
+                .iter()
+                .map(|(p, _, _)| files[p].len())
+                .sum::<usize>()
+                >= 128 * 1024
+        {
+            let prepared = std::thread::scope(|scope| {
+                // Keep the largest syntax trees on one thread to limit peak memory.
+                let mut ordered: Vec<_> = children.iter().collect();
+                ordered.sort_unstable_by_key(|(path, _, _)| files[path].len());
+                let total = ordered
+                    .iter()
+                    .map(|(path, _, _)| files[path].len())
+                    .sum::<usize>();
+                let mut bytes = 0;
+                let cut = ordered
+                    .iter()
+                    .position(|(path, _, _)| {
+                        bytes += files[path].len();
+                        bytes > total / 2
+                    })
+                    .unwrap_or(0);
+                if cut == 0 {
+                    return None;
+                }
+                let large = ordered.split_off(cut);
+                let index = &*self;
+                let group = move |lane: &[&(String, String, String)]| {
+                    lane.iter()
+                        .map(|(path, sub, dir)| {
+                            (path.to_string(), index.prepare(files, path, sub, dir, None))
+                        })
+                        .collect::<Map<_, _>>()
+                };
+                let worker = std::thread::Builder::new()
+                    .name("rust-sibling".into())
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, move || group(&ordered))
+                    .ok()?;
+                let mut parts = group(&large);
+                parts.extend(worker.join().ok()?);
+                Some(Index {
+                    parts,
+                    ..Default::default()
+                })
+            });
+            if let Some(cache) = prepared {
+                for (path, sub, dir) in children {
+                    self.attach(files, path, sub, dir, Some(&cache), false)
+                }
+                return;
+            }
+        }
+        for (path, sub, dir) in children {
+            self.attach(files, path, sub, dir, previous, false)
+        }
+    }
+    fn prepare(
+        &self,
+        files: &Files,
+        file: &str,
+        module: &str,
+        base: &str,
+        previous: Option<&Index>,
+    ) -> Arc<Index> {
+        let text = &files[file];
+        previous
+            .and_then(|idx| idx.parts.get(file))
+            .filter(|old| {
+                Arc::ptr_eq(&old.features, &self.features)
+                    && old.tauri == self.tauri
+                    && old.configured_target == self.configured_target
+                    && old.module == module
+                    && old.base == base
+                    && old.source.as_ref() == Some(text)
+            })
+            .cloned()
+            .unwrap_or_else(|| {
+                let mut part = Index {
+                    tauri: self.tauri,
+                    configured_target: self.configured_target,
+                    features: self.features.clone(),
+                    module: module.into(),
+                    base: base.into(),
+                    source: Some(text.clone()),
+                    filename: file.into(),
+                    lines: std::iter::once(0)
+                        .chain(text.match_indices('\n').map(|(i, _)| i + 1))
+                        .collect(),
+                    ..Default::default()
+                };
+                part.parse(files, file, module, base);
+                // All spans are now byte offsets. Only the scoped parser thread
+                // owns this span table, so no host spans are invalidated.
+                proc_macro2::extra::invalidate_current_thread_spans();
+                if let Some(tables) = &mut part.relations {
+                    tables.children.shrink_to_fit()
+                }
+                part.refs.finish();
+                part.defs.shrink_to_fit();
+                Arc::new(part)
+            })
+    }
+    fn parse(&mut self, files: &Files, file: &str, module: &str, base: &str) {
+        let text = &files[file];
+        if let Ok(mut ast) = syn::parse_file(text) {
+            let target = self
+                .features
+                .target
+                .as_deref()
+                .filter(|_| self.configured_target);
+            let features = target.and_then(|t| t.features.as_ref()).or_else(|| {
+                self.features
+                    .by_crate
+                    .get(module.split("::").next().unwrap().trim_end_matches("#bin"))
+            });
+            if target.is_some() || features.is_some() {
+                config::select(&mut ast.items, config::Active { features, target });
+            }
+            syn::visit::Visit::visit_file(
+                &mut References {
+                    idx: self,
+                    module,
+                    shadowed_matches: ast.items.iter().any(shadows_matches),
+                },
+                &ast,
+            );
+            self.items(files, file, module, base, &ast.items);
+        } else {
+            self.incomplete = true
+        }
+    }
+    fn items(&mut self, files: &Files, file: &str, module: &str, base: &str, items: &[Item]) {
+        let manager = self.tauri && tauri::imported(items);
+        for item in items {
+            let visibility = match item {
+                Item::Mod(m) => Some((&m.ident, &m.vis)),
+                Item::Trait(t) => Some((&t.ident, &t.vis)),
+                Item::Fn(f) => Some((&f.sig.ident, &f.vis)),
+                Item::Struct(s) => Some((&s.ident, &s.vis)),
+                Item::Enum(e) => Some((&e.ident, &e.vis)),
+                Item::Type(t) => Some((&t.ident, &t.vis)),
+                _ => None,
+            };
+            if let Some((id, vis)) = visibility
+                && !matches!(vis, syn::Visibility::Public(_))
+            {
+                self.relations_mut()
+                    .private
+                    .insert(format!("{module}::{id}").into());
+            }
+            match item {
+                Item::Struct(s) => {
+                    self.add(module, &s.ident, Kind::Struct);
+                    for f in &s.fields {
+                        if let Some(id) = &f.ident {
+                            self.add(&format!("{module}::{}::#field", s.ident), id, Kind::Field)
+                        }
+                    }
+                }
+                Item::Enum(e) => {
+                    self.add(module, &e.ident, Kind::Enum);
+                    for v in &e.variants {
+                        self.add(&format!("{module}::{}", e.ident), &v.ident, Kind::Variant)
+                    }
+                }
+                Item::Type(t) => self.add(module, &t.ident, Kind::Type),
+                Item::Macro(m) => {
+                    if let Some(id) = &m.ident {
+                        self.add(&format!("{module}::macro"), id, Kind::Macro)
+                    }
+                }
+                Item::Const(c) => self.add(module, &c.ident, Kind::Constant),
+                Item::Impl(i) => {
+                    if let syn::Type::Path(ty) = i.self_ty.as_ref() {
+                        let owner = self.path(module, &path_name(&ty.path));
+                        for item in &i.items {
+                            match item {
+                                syn::ImplItem::Fn(f) => {
+                                    let mut calls = Calls {
+                                        proofs: Default::default(),
+                                        index: self,
+                                        module,
+                                        types: Map::new(),
+                                    };
+                                    if f.sig.receiver().is_some() {
+                                        calls
+                                            .types
+                                            .insert("self".into(), vec![path_name(&ty.path)]);
+                                    }
+                                    syn::visit::Visit::visit_block(&mut calls, &f.block);
+                                    let kind = if i.trait_.is_none()
+                                        && f.sig.receiver().is_some()
+                                        && matches!(f.vis, syn::Visibility::Public(_))
+                                    {
+                                        Kind::Inherent
+                                    } else {
+                                        Kind::Method
+                                    };
+                                    self.add(&owner, &f.sig.ident, kind);
+                                    if i.attrs
+                                        .iter()
+                                        .chain(&f.attrs)
+                                        .any(|a| a.path().is_ident("cfg"))
+                                    {
+                                        self.relations_mut()
+                                            .conditional
+                                            .insert(format!("{owner}::{}", f.sig.ident));
+                                        self.relations_mut()
+                                            .conditional_impls
+                                            .insert(f.sig.ident.span().byte_range().start);
+                                    }
+                                    if let Some((_, t, _)) = &i.trait_ {
+                                        let method = self.defs.last().unwrap().clone();
+                                        let key = self.path(
+                                            module,
+                                            &format!("{}::{}", path_name(t), f.sig.ident),
+                                        );
+                                        self.relations_mut().implementations.push((key, method));
+                                    }
+                                }
+                                syn::ImplItem::Type(t) => self.add(&owner, &t.ident, Kind::Type),
+                                syn::ImplItem::Const(c) => {
+                                    self.add(&owner, &c.ident, Kind::Constant)
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if let (Some((_, t, _)), syn::Type::Path(ty)) = (&i.trait_, i.self_ty.as_ref())
+                    {
+                        let id = &ty.path.segments.last().unwrap().ident;
+                        let r = id.span().byte_range();
+                        if i.attrs.iter().any(|a| a.path().is_ident("cfg")) {
+                            self.relations_mut().conditional_impls.insert(r.start);
+                        }
+                        let key = self.path(module, &path_name(t));
+                        let filename = self.filename.clone();
+                        self.relations_mut().implementations.push((
+                            key,
+                            Symbol {
+                                file: filename,
+                                path: format!("{module}::{id}"),
+                                kind: Kind::Impl,
+                                start: r.start,
+                                end: r.end,
+                            },
+                        ));
+                    }
+                }
+                Item::Fn(f) => {
+                    let mut proofs = tauri::Proofs::default();
+                    if manager {
+                        syn::visit::Visit::visit_block(&mut proofs, &f.block);
+                    }
+                    let mut visitor = Calls {
+                        proofs,
+                        index: self,
+                        module,
+                        types: Map::new(),
+                    };
+                    syn::visit::Visit::visit_item_fn(&mut visitor, f);
+                    self.add(module, &f.sig.ident, Kind::Function);
+                    if f.attrs.iter().any(|a| a.path().is_ident("cfg")) {
+                        self.relations_mut()
+                            .conditional
+                            .insert(format!("{module}::{}", f.sig.ident));
+                        let mut guards = f.attrs.iter().filter(|a| a.path().is_ident("cfg"));
+                        if let Some(a) = guards.next()
+                            && guards.next().is_none()
+                            && let syn::Meta::List(m) = &a.meta
+                        {
+                            let range = f.sig.ident.span().byte_range().start
+                                ..f.block.brace_token.span.close().byte_range().end;
+                            self.relations_mut()
+                                .guards
+                                .entry(file.into())
+                                .or_default()
+                                .push((range, m.tokens.to_string()));
+                        }
+                    }
+                }
+                Item::Trait(t) => {
+                    self.add(module, &t.ident, Kind::Trait);
+                    for item in &t.items {
+                        if let syn::TraitItem::Fn(f) = item {
+                            self.add(
+                                &format!("{module}::{}", t.ident),
+                                &f.sig.ident,
+                                Kind::Method,
+                            )
+                        }
+                    }
+                }
+                Item::Use(u) => self.import(
+                    module,
+                    String::new(),
+                    &u.tree,
+                    matches!(u.vis, syn::Visibility::Public(_)),
+                    u.attrs
+                        .iter()
+                        .any(|a| a.path().is_ident("cfg") || a.path().is_ident("cfg_attr")),
+                ),
+                Item::Mod(m) => {
+                    let sub = format!("{module}::{}", m.ident);
+                    let dir = join(base, &m.ident.to_string());
+                    if let Some((_, list)) = &m.content {
+                        self.items(files, file, &sub, &dir, list)
+                    } else if let Some(attr) = m.attrs.iter().find(|a| a.path().is_ident("path")) {
+                        let parent = file.rsplit_once('/').map_or("", |p| p.0);
+                        let parent = if self.module == module { parent } else { base };
+                        if let syn::Meta::NameValue(n) = &attr.meta
+                            && let syn::Expr::Lit(l) = &n.value
+                            && let syn::Lit::Str(s) = &l.lit
+                            && !s.value().starts_with('/')
+                        {
+                            let path = join(parent, &s.value());
+                            if files.contains_key(&path) {
+                                self.relations_mut().children.push((
+                                    path.clone(),
+                                    sub,
+                                    path.rsplit_once('/').map_or("", |p| p.0).into(),
+                                ));
+                                continue;
+                            }
+                        }
+                        self.incomplete = true;
+                    } else {
+                        let choices = [format!("{dir}.rs"), join(&dir, "mod.rs")];
+                        let mut found = choices.iter().filter(|p| files.contains_key(*p));
+                        if let (Some(path), None) = (found.next(), found.next()) {
+                            self.relations_mut().children.push((path.clone(), sub, dir))
+                        } else {
+                            self.incomplete = true
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    fn add(&mut self, module: &str, id: &syn::Ident, kind: Kind) {
+        let r = id.span().byte_range();
+        self.defs.push(Symbol {
+            file: self.filename.clone(),
+            path: format!("{module}::{id}"),
+            kind,
+            start: r.start,
+            end: r.end,
+        });
+    }
+    fn import(
+        &mut self,
+        module: &str,
+        prefix: String,
+        t: &UseTree,
+        public: bool,
+        conditional: bool,
+    ) {
+        let (name, alias) = match t {
+            UseTree::Path(p) => {
+                return self.import(
+                    module,
+                    format!("{prefix}{}::", p.ident),
+                    &p.tree,
+                    public,
+                    conditional,
+                );
+            }
+            UseTree::Group(g) => {
+                for child in &g.items {
+                    self.import(module, prefix.clone(), child, public, conditional)
+                }
+                return;
+            }
+            UseTree::Name(n) => (&n.ident, &n.ident),
+            UseTree::Rename(r) => (&r.ident, &r.rename),
+            UseTree::Glob(_) => {
+                let target = self.path(module, &prefix);
+                self.relations_mut()
+                    .globs
+                    .push((module.into(), target, public, conditional));
+                return;
+            }
+        };
+        if conditional {
+            self.relations_mut()
+                .uncertain_imports
+                .insert(format!("{module}::{alias}"));
+        }
+        if !public {
+            self.relations_mut()
+                .private
+                .insert(format!("{module}::{alias}").into());
+        }
+        let path = self.path(module, &format!("{prefix}{name}"));
+        self.relations_mut()
+            .aliases
+            .entry(format!("{module}::{alias}"))
+            .or_default()
+            .push(path);
+    }
+    fn path(&self, module: &str, name: &str) -> String {
+        let mut base = module;
+        let mut rest = name;
+        while let Some((head, tail)) = rest.split_once("::") {
+            match head {
+                "crate" => base = module.split("::").next().unwrap(),
+                "self" => {}
+                "super" => base = base.rsplit_once("::").map_or("", |p| p.0),
+                _ => break,
+            }
+            rest = tail;
+        }
+        format!("{base}::{rest}")
+    }
+    fn resolve(&self, path: String) -> BTreeSet<String> {
+        let mut seen = BTreeSet::new();
+        let mut todo = vec![path];
+        while let Some(p) = todo.pop() {
+            if seen.len() > 128 || !seen.insert(p.clone()) {
+                continue;
+            }
+            let mut prefix = p.as_str();
+            loop {
+                if let Some(a) = self.relations().aliases.get(prefix) {
+                    for v in a {
+                        let next = format!("{v}{}", &p[prefix.len()..]);
+                        // Apply privacy at a crate boundary, before following public re-exports.
+                        if !v.contains("::") {
+                            let mut candidate = next.as_str();
+                            let mut blocked = false;
+                            while let Some((parent, _)) = candidate.rsplit_once("::") {
+                                if self.relations().private.contains(candidate) {
+                                    blocked = true;
+                                    break;
+                                }
+                                candidate = parent;
+                            }
+                            if blocked {
+                                continue;
+                            }
+                        }
+                        todo.push(next)
+                    }
+                    break;
+                }
+                let Some((parent, _)) = prefix.rsplit_once("::") else {
+                    break;
+                };
+                prefix = parent;
+            }
+        }
+        seen
+    }
+}
+fn path_name(p: &syn::Path) -> String {
+    p.segments
+        .iter()
+        .map(|s| s.ident.to_string())
+        .collect::<Vec<_>>()
+        .join("::")
+}
+impl Index {
+    fn position(&self, file: &str, text: &str, i: usize) -> Value {
+        let lines = &self.parts[file].lines;
+        let line = lines.partition_point(|&start| start <= i) - 1;
+        json!({"line":line,"character":text[lines[line]..i].encode_utf16().count()})
+    }
+}
+impl Index {
+    fn lookup(&self, files: &Files, file: &str, q: &Value) -> Vec<Symbol> {
+        if q["operation"] == "workspaceSymbol" {
+            let term = q["query"].as_str().unwrap_or("").to_lowercase();
+            return self
+                .definitions()
+                .filter(|d| {
+                    term.is_empty()
+                        || d.path
+                            .rsplit("::")
+                            .next()
+                            .unwrap()
+                            .to_lowercase()
+                            .contains(&term)
+                })
+                .cloned()
+                .collect();
+        }
+        if q["operation"] == "documentSymbol" {
+            return self
+                .parts
+                .get(file)
+                .map(|p| p.defs.clone())
+                .unwrap_or_default();
+        }
+        let Some(text) = files.get(file) else {
+            return vec![];
+        };
+        let Some(offset) = self.offset_at(file, text, &q["position"]) else {
+            return vec![];
+        };
+        if q["operation"] == "typeDefinition"
+            && let Some(part) = self.parts.get(file)
+        {
+            let owners: BTreeSet<_> = part
+                .relations()
+                .type_uses
+                .iter()
+                .filter(|(r, _)| r.contains(&offset))
+                .flat_map(|(_, path)| self.resolve(path.clone()))
+                .collect();
+            if !owners.is_empty() {
+                return self.matches(file, offset, owners, q);
+            }
+        }
+        self.matches(file, offset, self.paths_at(file, offset), q)
+    }
+    fn paths_at(&self, file: &str, offset: usize) -> BTreeSet<String> {
+        let mut paths = BTreeSet::new();
+        let Some(part) = self.parts.get(file) else {
+            return paths;
+        };
+        for (_, path) in part.refs.at(offset) {
+            paths.extend(self.resolve(path.to_owned()));
+        }
+        for s in part
+            .defs
+            .iter()
+            .filter(|d| (d.start..d.end).contains(&offset))
+        {
+            paths.extend(self.resolve(s.path.clone()));
+        }
+        paths
+    }
+    // Only a closed, unbranched local binding can be independent of missing crates.
+    // Never apply this proof to enumerations, failed lookups or damaged source.
+    fn local_binding(&self, file: &str, text: &str, pos: &Value, target: &Symbol) -> bool {
+        let Some(part) = self.parts.get(file) else {
+            return false;
+        };
+        let Some(offset) = self.offset_at(file, text, pos) else {
+            return false;
+        };
+        let root = part.module.split("::").next().unwrap();
+        let local = |name: &str| name == root || root.strip_suffix("#bin") == Some(name);
+        if !local(target.path.split("::").next().unwrap()) {
+            return false;
+        }
+        let mut refs = part.refs.at(offset);
+        let Some((_, path)) = refs.next() else {
+            return false;
+        };
+        if refs.next().is_some() {
+            return false;
+        }
+        let mut path = std::borrow::Cow::Borrowed(path);
+        for _ in 0..128 {
+            let mut prefix = path.as_ref();
+            loop {
+                if self.relations().unresolved_globs.contains(prefix) {
+                    return false;
+                }
+                if let Some(aliases) = self.relations().aliases.get(prefix) {
+                    if prefix
+                        .rsplit_once("::")
+                        .is_some_and(|(scope, _)| self.relations().unresolved_globs.contains(scope))
+                    {
+                        return false;
+                    }
+                    let [next] = aliases.as_slice() else {
+                        return false;
+                    };
+                    if !local(next.split("::").next().unwrap()) {
+                        return false;
+                    }
+                    path = std::borrow::Cow::Owned(format!("{next}{}", &path[prefix.len()..]));
+                    break;
+                }
+                let Some((parent, _)) = prefix.rsplit_once("::") else {
+                    return path == target.path;
+                };
+                prefix = parent;
+            }
+        }
+        false
+    }
+    fn guard(&self, file: &str, offset: usize) -> Option<&str> {
+        self.parts
+            .get(file)?
+            .relations()
+            .guards
+            .get(file)?
+            .iter()
+            .find(|(r, _)| r.contains(&offset))
+            .map(|(_, g)| g.as_str())
+    }
+    fn candidate(&self, defs: &[Symbol], file: &str, text: &str, p: &Value) -> bool {
+        self.offset_at(file, text, p).is_some_and(|i| {
+            let imports = &self.relations().uncertain_imports;
+            if !imports.is_empty()
+                && self.paths_at(file, i).iter().any(|p| {
+                    let mut prefix = p.as_str();
+                    while let Some((parent, _)) = prefix.rsplit_once("::") {
+                        if imports.contains(prefix) {
+                            return true;
+                        }
+                        prefix = parent;
+                    }
+                    false
+                })
+            {
+                return true;
+            }
+            self.parts.get(file).is_some_and(|part| {
+                part.refs.at(i).any(|(s, _)| {
+                    s.kind == Kind::Candidate
+                        || (s.kind == Kind::Managed
+                            && !matches!(defs,[d] if d.kind==Kind::Inherent))
+                })
+            })
+        })
+    }
+    fn uncertain(&self, d: &Symbol, file: &str, text: &str, p: &Value) -> bool {
+        self.relations().conditional.contains(&d.path)
+            && self.guard(&d.file, d.start).is_none_or(|g| {
+                self.offset_at(file, text, p)
+                    .and_then(|i| self.guard(file, i))
+                    != Some(g)
+            })
+    }
+    fn offset_at(&self, file: &str, text: &str, p: &Value) -> Option<usize> {
+        let line = p["line"].as_u64()?;
+        let col = p["character"].as_u64()?;
+        let start = *self.parts.get(file)?.lines.get(line as usize)?;
+        let mut units = 0;
+        text[start..]
+            .split('\n')
+            .next()
+            .unwrap()
+            .char_indices()
+            .find_map(|(i, c)| {
+                let matched = units == col;
+                units += c.len_utf16() as u64;
+                matched.then_some(start + i)
+            })
+    }
+    fn matches(
+        &self,
+        file: &str,
+        offset: usize,
+        paths: BTreeSet<String>,
+        q: &Value,
+    ) -> Vec<Symbol> {
+        if q["operation"] == "references" {
+            let targets: BTreeSet<_> = self
+                .definitions()
+                .filter(|d| paths.contains(&d.path))
+                .map(|d| d.path.clone())
+                .collect();
+            if targets.is_empty() {
+                return vec![];
+            }
+            // A prefix substitution preserves the final identifier except for a
+            // whole-path alias. Resolve only those two kinds of potential matches.
+            let names: BTreeSet<_> = targets
+                .iter()
+                .map(|p| p.rsplit("::").next().unwrap())
+                .collect();
+            let mut results = Vec::new();
+            for part in self.parts.values() {
+                for (r, path) in part.refs.iter() {
+                    if r.kind == Kind::Candidate
+                        || !(names.contains(path.rsplit("::").next().unwrap())
+                            || self.relations().aliases.contains_key(path))
+                    {
+                        continue;
+                    }
+                    if !self.resolve(path.to_owned()).is_disjoint(&targets) {
+                        results.push(Symbol {
+                            file: part.filename.clone(),
+                            path: path.into(),
+                            kind: Kind::Reference,
+                            start: r.start as usize,
+                            end: r.end as usize,
+                        });
+                    }
+                }
+            }
+            if q["includeDeclaration"] == true {
+                results.extend(
+                    self.definitions()
+                        .filter(|s| targets.contains(&s.path))
+                        .cloned(),
+                )
+            }
+            results.sort_by(|a, b| (&a.file, a.start).cmp(&(&b.file, b.start)));
+            results.dedup_by(|a, b| a.file == b.file && a.start == b.start);
+            return results;
+        }
+        if q["operation"] == "implementation" {
+            return self
+                .parts
+                .values()
+                .flat_map(|p| &p.relations().implementations)
+                .filter(|(key, _)| !self.resolve(key.clone()).is_disjoint(&paths))
+                .map(|(_, d)| d.clone())
+                .collect();
+        }
+        if q["operation"] == "definition" {
+            let mut found = Vec::new();
+            for path in &paths {
+                let start = self
+                    .by_path
+                    .partition_point(|(part, id)| part.defs[*id].path < *path);
+                found.extend(
+                    self.by_path[start..]
+                        .iter()
+                        .map(|(part, id)| &part.defs[*id])
+                        .take_while(|d| d.path == *path)
+                        .cloned(),
+                );
+            }
+            if paths.len() > 1 {
+                found.sort_by(|a, b| (&a.file, a.start).cmp(&(&b.file, b.start)));
+            }
+            return found;
+        }
+        self.definitions()
+            .filter(|d| {
+                paths.contains(&d.path) && (q["operation"] != "typeDefinition" || d.kind.is_type())
+            })
+            .cloned()
+            .map(|mut d| {
+                if q["operation"] == "hover"
+                    && let Some((s, _)) = self.parts[file]
+                        .refs
+                        .iter()
+                        .find(|(s, _)| s.contains(offset))
+                {
+                    d.file = self.parts[file].filename.clone();
+                    d.start = s.start as usize;
+                    d.end = s.end as usize;
+                }
+                d
+            })
+            .collect()
+    }
+}
+struct Calls<'a> {
+    proofs: tauri::Proofs,
+    index: &'a mut Index,
+    module: &'a str,
+    types: Map<String, Vec<String>>,
+}
+impl<'ast> syn::visit::Visit<'ast> for Calls<'_> {
+    fn visit_item_fn(&mut self, f: &'ast syn::ItemFn) {
+        for arg in &f.sig.inputs {
+            if let syn::FnArg::Typed(a) = arg
+                && let syn::Pat::Ident(p) = a.pat.as_ref()
+            {
+                let ty = match a.ty.as_ref() {
+                    syn::Type::Reference(r) => r.elem.as_ref(),
+                    other => other,
+                };
+                if let syn::Type::Path(t) = ty {
+                    let name = path_name(&t.path);
+                    let bounds =
+                        if let Some(g) = f.sig.generics.type_params().find(|g| g.ident == name) {
+                            let predicates = f
+                                .sig
+                                .generics
+                                .where_clause
+                                .iter()
+                                .flat_map(|w| &w.predicates)
+                                .filter_map(|pred| {
+                                    if let syn::WherePredicate::Type(t) = pred
+                                        && let syn::Type::Path(path) = &t.bounded_ty
+                                        && path.path.is_ident(&g.ident)
+                                    {
+                                        Some(&t.bounds)
+                                    } else {
+                                        None
+                                    }
+                                });
+                            g.bounds
+                                .iter()
+                                .chain(predicates.flatten())
+                                .filter_map(|b| {
+                                    if let syn::TypeParamBound::Trait(tr) = b {
+                                        Some(path_name(&tr.path))
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .collect()
+                        } else {
+                            vec![name]
+                        };
+                    self.types.insert(p.ident.to_string(), bounds);
+                }
+            }
+        }
+        self.visit_block(&f.block);
+    }
+    fn visit_block(&mut self, b: &'ast syn::Block) {
+        if !b.stmts.iter().any(|s| matches!(s, syn::Stmt::Local(_))) {
+            syn::visit::visit_block(self, b);
+            return;
+        }
+        let outer = self.types.clone();
+        syn::visit::visit_block(self, b);
+        self.types = outer;
+    }
+    fn visit_local(&mut self, l: &'ast syn::Local) {
+        for attr in l.attrs.iter().filter(|a| a.path().is_ident("cfg")) {
+            if let syn::Meta::List(m) = &attr.meta {
+                let range =
+                    attr.pound_token.span.byte_range().start..l.semi_token.span.byte_range().end;
+                let file = self.index.filename.to_string();
+                self.index
+                    .relations_mut()
+                    .guards
+                    .entry(file)
+                    .or_default()
+                    .push((range, m.tokens.to_string()));
+            }
+        }
+        syn::visit::visit_local(self, l);
+        let (pat, explicit) = if let syn::Pat::Type(t) = &l.pat {
+            (t.pat.as_ref(), Some(t.ty.as_ref()))
+        } else {
+            (&l.pat, None)
+        };
+        if let syn::Pat::Ident(i) = pat {
+            let key = i.ident.to_string();
+            self.types.remove(&key);
+            let owner = match (explicit, l.init.as_ref().map(|init| init.expr.as_ref())) {
+                (Some(syn::Type::Path(t)), _) => Some(&t.path),
+                (None, Some(syn::Expr::Struct(s))) => Some(&s.path),
+                (None, Some(syn::Expr::Path(p))) => Some(&p.path),
+                _ => None,
+            };
+            if let Some(path) = owner {
+                self.types.insert(key, vec![path_name(path)]);
+            }
+        }
+    }
+    fn visit_expr_path(&mut self, e: &'ast syn::ExprPath) {
+        if let Some(id) = e.path.get_ident()
+            && let Some(owners) = self.types.get(&id.to_string())
+        {
+            for owner in owners {
+                let path = self.index.path(self.module, owner);
+                self.index
+                    .relations_mut()
+                    .type_uses
+                    .push((id.span().byte_range(), path))
+            }
+        }
+        syn::visit::visit_expr_path(self, e)
+    }
+    fn visit_expr_field(&mut self, e: &'ast syn::ExprField) {
+        if let syn::Expr::Path(p) = e.base.as_ref()
+            && let syn::Member::Named(id) = &e.member
+            && let Some(owners) = self.types.get(&path_name(&p.path))
+        {
+            let r = id.span().byte_range();
+            for owner in owners {
+                let path = self
+                    .index
+                    .path(self.module, &format!("{owner}::#field::{id}"));
+                self.index.refs.add(r.clone(), path, Kind::Reference);
+            }
+        }
+        syn::visit::visit_expr_field(self, e);
+    }
+    fn visit_expr_method_call(&mut self, e: &'ast syn::ExprMethodCall) {
+        let mut targets = vec![];
+        if let syn::Expr::Path(p) = e.receiver.as_ref()
+            && let Some(owners) = self.types.get(&path_name(&p.path))
+        {
+            for owner in owners {
+                targets.push(
+                    self.index
+                        .path(self.module, &format!("{owner}::{}", e.method)),
+                )
+            }
+        }
+        let r = e.method.span().byte_range();
+        // A type argument does not prove the return type. Keep these out of exact references.
+        if let syn::Expr::MethodCall(inner) = e.receiver.as_ref()
+            && let Some(args) = &inner.turbofish
+            && args.args.len() == 1
+            && let Some(syn::GenericArgument::Type(syn::Type::Path(ty))) = args.args.first()
+        {
+            let path = self.index.path(
+                self.module,
+                &format!("{}::{}", path_name(&ty.path), e.method),
+            );
+            self.index.refs.add(
+                r.clone(),
+                path,
+                if self.proofs.methods.contains(&r.start) {
+                    Kind::Managed
+                } else {
+                    Kind::Candidate
+                },
+            );
+        }
+        for path in targets {
+            self.index.refs.add(r.clone(), path, Kind::Reference);
+        }
+        syn::visit::visit_expr_method_call(self, e);
+    }
+}
+
+fn shadows_matches(item: &Item) -> bool {
+    fn binds(tree: &UseTree) -> bool {
+        match tree {
+            UseTree::Name(n) => n.ident == "matches",
+            UseTree::Rename(r) => r.rename == "matches",
+            UseTree::Path(p) => binds(&p.tree),
+            UseTree::Group(g) => g.items.iter().any(binds),
+            UseTree::Glob(_) => false,
+        }
+    }
+    match item {
+        Item::Macro(m) => m.ident.as_ref().is_some_and(|id| id == "matches"),
+        Item::Use(u) => binds(&u.tree),
+        _ => false,
+    }
+}
+struct References<'a> {
+    shadowed_matches: bool,
+    idx: &'a mut Index,
+    module: &'a str,
+}
+impl References<'_> {
+    fn record(&mut self, name: String, id: &syn::Ident) {
+        let r = id.span().byte_range();
+        let path = self.idx.path(self.module, &name);
+        self.idx.refs.add(r, path, Kind::Reference);
+    }
+    fn import(&mut self, prefix: String, u: &UseTree) {
+        match u {
+            UseTree::Path(p) => self.import(format!("{prefix}{}::", p.ident), &p.tree),
+            UseTree::Group(g) => {
+                for t in &g.items {
+                    self.import(prefix.clone(), t)
+                }
+            }
+            UseTree::Rename(n) => self.record(format!("{prefix}{}", n.ident), &n.ident),
+            UseTree::Name(n) => self.record(format!("{prefix}{}", n.ident), &n.ident),
+            _ => {}
+        }
+    }
+}
+impl<'ast> syn::visit::Visit<'ast> for References<'_> {
+    fn visit_item_mod(&mut self, m: &'ast syn::ItemMod) {
+        if let Some((_, items)) = &m.content {
+            let module = format!("{}::{}", self.module, m.ident);
+            let mut nested = References {
+                shadowed_matches: self.shadowed_matches || items.iter().any(shadows_matches),
+                idx: self.idx,
+                module: &module,
+            };
+            for item in items {
+                nested.visit_item(item)
+            }
+        }
+    }
+    fn visit_block(&mut self, block: &'ast syn::Block) {
+        let old = self.shadowed_matches;
+        self.shadowed_matches |= block
+            .stmts
+            .iter()
+            .any(|s| matches!(s,syn::Stmt::Item(i) if shadows_matches(i)));
+        syn::visit::visit_block(self, block);
+        self.shadowed_matches = old;
+    }
+    fn visit_macro(&mut self, m: &'ast syn::Macro) {
+        // Read explicit paths only. Never expand a project macro.
+        let name = path_name(&m.path);
+        if ((name == "matches" && !self.shadowed_matches)
+            || matches!(name.as_str(), "std::matches" | "core::matches"))
+            && let Ok(subject) = m.parse_body_with(|input: syn::parse::ParseStream| {
+                let subject = input.parse::<syn::Expr>()?;
+                input.parse::<syn::Token![,]>()?;
+                syn::Pat::parse_multi_with_leading_vert(input)?;
+                if input.peek(syn::Token![if]) {
+                    input.parse::<syn::Token![if]>()?;
+                    input.parse::<syn::Expr>()?;
+                }
+                input.parse::<Option<syn::Token![,]>>()?;
+                Ok(subject)
+            })
+        {
+            // Patterns and guard bindings have a separate scope.
+            self.visit_expr(&subject);
+        }
+        if name == "tauri::generate_handler" {
+            if let Ok(paths) = m.parse_body_with(
+                syn::punctuated::Punctuated::<syn::Path, syn::Token![,]>::parse_terminated,
+            ) {
+                for p in &paths {
+                    self.visit_path(p)
+                }
+            }
+            return;
+        }
+        if matches!(
+            name.as_str(),
+            "format"
+                | "tokio::join"
+                | "json"
+                | "serde_json::json"
+                | "assert"
+                | "assert_eq"
+                | "assert_ne"
+                | "debug_assert"
+                | "debug_assert_eq"
+                | "debug_assert_ne"
+        ) && let Ok(args) = m.parse_body_with(
+            syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated,
+        ) {
+            for e in &args {
+                self.visit_expr(e)
+            }
+        }
+        if matches!(name.as_str(), "serde_json::json" | "json")
+            && let Ok(values) = m.parse_body_with(|input: syn::parse::ParseStream| {
+                let object;
+                syn::braced!(object in input);
+                let mut values = Vec::new();
+                while !object.is_empty() {
+                    object.parse::<syn::LitStr>()?;
+                    object.parse::<syn::Token![:]>()?;
+                    values.push(object.parse::<syn::Expr>()?);
+                    if !object.is_empty() {
+                        object.parse::<syn::Token![,]>()?;
+                    }
+                }
+                Ok(values)
+            })
+        {
+            for expr in &values {
+                self.visit_expr(expr);
+            }
+        }
+        if m.path.is_ident("macro_rules") {
+            return;
+        }
+        if let Some(id) = m.path.get_ident() {
+            self.record(format!("macro::{id}"), id)
+        }
+    }
+    fn visit_path(&mut self, p: &'ast syn::Path) {
+        if let Some(last) = p.segments.last() {
+            self.record(path_name(p), &last.ident)
+        }
+        syn::visit::visit_path(self, p);
+    }
+    fn visit_item_use(&mut self, u: &'ast syn::ItemUse) {
+        self.import(String::new(), &u.tree)
+    }
+}

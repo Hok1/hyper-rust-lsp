@@ -1,0 +1,228 @@
+//! Embedded H1 adapter. File access, document versions and leases belong to Core.
+pub use super::config::TrustedLibraryTarget;
+use super::{Files, Provider};
+use hyper_lsp_core::{
+    Cancellation, Delivery, Description, Error, Handle, HostServices, LanguageProvider, Lease,
+    Operation, Page, Request, Result, Status,
+};
+use serde_json::Value;
+use std::sync::{Arc, Mutex};
+
+pub struct RustProvider {
+    host: Arc<dyn HostServices>,
+    root: String,
+    binding: Mutex<Option<Binding>>,
+    target: Option<Arc<TrustedLibraryTarget>>,
+}
+struct Binding {
+    workspace: String,
+    capacity: usize,
+    users: usize,
+    _lease: Lease,
+    engine: Provider,
+}
+
+pub fn create_provider(host: Arc<dyn HostServices>, root: &str) -> Result<RustProvider> {
+    create_provider_with_targets(host, root, &[])
+}
+
+/// Construct a fresh scoped provider for each configuration. The host must
+/// verify provenance, revoke old requests and use a new workspace identity.
+pub fn create_provider_with_targets(
+    host: Arc<dyn HostServices>,
+    root: &str,
+    targets: &[TrustedLibraryTarget],
+) -> Result<RustProvider> {
+    let target = match targets {
+        [one] if one.supported() => Some(Arc::new(one.clone())),
+        _ => None,
+    };
+    let url = url::Url::parse(root).map_err(|_| Error::Invalid)?;
+    if url.scheme() != "file"
+        || !root.ends_with('/')
+        || url.as_str() != root
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(RustProvider {
+        host,
+        root: root.into(),
+        binding: Mutex::new(None),
+        target,
+    })
+}
+impl RustProvider {
+    fn owns(&self, h: &Handle) -> bool {
+        Arc::ptr_eq(&self.host, &h.host)
+    }
+    fn run(&self, h: &Handle, r: &Request, c: &Cancellation) -> Result<Page> {
+        if !self.owns(h) || h.workspace != r.workspace_id {
+            return Err(Error::Denied);
+        }
+        if c.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if h.revision() != r.revision {
+            return Err(Error::Stale);
+        }
+        let mut state = self.binding.lock().map_err(|_| Error::Unavailable)?;
+        let b = state
+            .as_mut()
+            .filter(|b| b.workspace == h.workspace)
+            .ok_or(Error::Denied)?;
+        let mut files = Files::new();
+        let mut left = b.capacity;
+        let mut document_seen = r.document.is_none();
+        for uri in h.list() {
+            if c.cancelled() {
+                return Err(Error::Cancelled);
+            }
+            if !uri.ends_with(".rs") && !uri.ends_with("/Cargo.toml") {
+                continue;
+            }
+            let relative = uri.strip_prefix(&self.root).ok_or(Error::Denied)?;
+            let path = percent_encoding::percent_decode_str(relative)
+                .decode_utf8()
+                .map_err(|_| Error::Invalid)?;
+            if path.contains(['\\', ':', '%', '?', '#'])
+                || path.split('/').any(|s| matches!(s, "" | "." | ".."))
+            {
+                return Err(Error::Denied);
+            }
+            let snapshot = h.read(&r.session_id, &uri)?;
+            if snapshot.revision != r.revision {
+                return Err(Error::Stale);
+            }
+            if let Some(d) = &r.document
+                && d.uri == uri
+            {
+                if d.version != snapshot.version {
+                    return Err(Error::Stale);
+                }
+                document_seen = true;
+            }
+            left = left
+                .checked_sub(path.len() + snapshot.text.len())
+                .ok_or(Error::BudgetExceeded)?;
+            if files.insert(path.into_owned(), snapshot.text).is_some() {
+                return Err(Error::Invalid);
+            }
+        }
+        if !document_seen {
+            return Err(Error::Missing);
+        }
+        b.engine.bind_snapshot(files, r.revision);
+        // Keep Core's original document version in the cursor identity.
+        let q = serde_json::to_value(r).map_err(|_| Error::Invalid)?;
+        let response = b.engine.query_snapshot(&q, || c.cancelled());
+        if c.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        serde_json::from_value(response).map_err(|_| Error::Invalid)
+    }
+}
+impl LanguageProvider for RustProvider {
+    fn describe(&self) -> Description {
+        use Operation::*;
+        Description {
+            provider_id: "rust".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            languages: vec!["rust".into()],
+            operations: vec![
+                Definition,
+                Implementation,
+                References,
+                Hover,
+                TypeDefinition,
+                WorkspaceSymbol,
+                DocumentSymbol,
+            ],
+            config_version: 1,
+            index_version: 1,
+        }
+    }
+    fn attach(&self, workspace: &str, config: Value, lease_bytes: usize) -> Result<Handle> {
+        if workspace.is_empty()
+            || !(config.is_null() || config.as_object().is_some_and(|o| o.is_empty()))
+        {
+            return Err(Error::Invalid);
+        }
+        if lease_bytes == 0 {
+            return Err(Error::BudgetExceeded);
+        }
+        let mut state = self.binding.lock().map_err(|_| Error::Unavailable)?;
+        if let Some(b) = state.as_mut() {
+            if b.workspace != workspace || b.capacity != lease_bytes {
+                return Err(Error::Conflict);
+            }
+            b.users += 1;
+        } else {
+            let lease = self.host.reserve(lease_bytes)?;
+            let mut engine = super::with_budget(&self.root, workspace, vec![], lease_bytes)
+                .map_err(|_| Error::Invalid)?;
+            Arc::make_mut(&mut engine.features).target = self.target.clone();
+            *state = Some(Binding {
+                workspace: workspace.into(),
+                capacity: lease_bytes,
+                users: 1,
+                _lease: lease,
+                engine,
+            });
+        }
+        Ok(Handle {
+            workspace: workspace.into(),
+            host: self.host.clone(),
+        })
+    }
+    fn apply(
+        &self,
+        h: &Handle,
+        changes: &[hyper_lsp_core::Change],
+    ) -> Result<hyper_lsp_core::Applied> {
+        let state = self.binding.lock().map_err(|_| Error::Unavailable)?;
+        if !self.owns(h) || !state.as_ref().is_some_and(|b| b.workspace == h.workspace) {
+            return Err(Error::Denied);
+        }
+        h.apply(changes)
+    }
+    fn query(&self, h: &Handle, r: &Request, c: &Cancellation, receiver: &mut dyn FnMut(Page)) {
+        if !self.owns(h) {
+            receiver(r.page(Status::Error, vec![]));
+            return;
+        }
+        let guard = Delivery::begin(h, r, c);
+        let page = self.run(h, r, c).unwrap_or_else(|e| {
+            r.page(
+                match e {
+                    Error::Cancelled => Status::Cancelled,
+                    Error::Stale => Status::Stale,
+                    Error::BudgetExceeded => Status::BudgetExceeded,
+                    _ => Status::Error,
+                },
+                vec![],
+            )
+        });
+        receiver(guard.finish(page))
+    }
+    fn release(&self, h: &Handle, session: Option<&str>, _: &str) {
+        if !self.owns(h) {
+            return;
+        }
+        let mut state = self.binding.lock().unwrap();
+        if let Some(b) = state.as_mut().filter(|b| b.workspace == h.workspace) {
+            if session.is_none() {
+                b.users -= 1;
+                if b.users > 0 {
+                    return;
+                }
+                *state = None;
+            } else {
+                b.engine.bind_snapshot(Files::new(), h.revision());
+            }
+            h.release(session);
+        }
+    }
+}
+mod hosted;

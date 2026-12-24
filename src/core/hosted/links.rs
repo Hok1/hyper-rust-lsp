@@ -1,0 +1,261 @@
+use super::*;
+use hyper_lsp_core::{Confidence, Error};
+use std::collections::BTreeMap;
+
+type Edge = (usize, usize, RelationKind);
+#[derive(Default)]
+pub(super) struct Graph {
+    pub docs: Vec<std::sync::Arc<Document>>,
+    shapes: BTreeMap<usize, (usize, bool, usize, bool)>,
+    types: BTreeMap<String, Option<usize>>,
+    implementations: Vec<(usize, String, String)>,
+    gap: bool,
+}
+// Resolve only explicit paths within this crate. Never search by final segment.
+fn qualify(module: &str, path: &syn::Path) -> Option<String> {
+    if path.leading_colon.is_some() {
+        return None;
+    }
+    let mut base = module.to_string();
+    for seg in &path.segments {
+        let name = seg.ident.to_string();
+        match name.as_str() {
+            "crate" => base = "crate".into(),
+            "self" => {}
+            "super" => base = base.rsplit_once("::")?.0.into(),
+            _ => {
+                base.push_str("::");
+                base.push_str(&name);
+            }
+        }
+    }
+    Some(base)
+}
+impl Graph {
+    pub fn method(&mut self, row: usize, sig: &Signature) {
+        self.shapes.insert(
+            row,
+            (
+                sig.inputs.len(),
+                sig.receiver().is_some(),
+                sig.generics.type_params().count(),
+                sig.asyncness.is_some(),
+            ),
+        );
+    }
+    pub fn record(&mut self, item: &Item, module: &str, name: &syn::Ident, row: usize) {
+        match item {
+            Item::Struct(_) | Item::Enum(_) | Item::Trait(_) => {
+                self.types
+                    .entry(format!("{module}::{name}"))
+                    .and_modify(|i| *i = None)
+                    .or_insert(Some(row));
+            }
+            Item::Impl(i) if i.trait_.is_some() => {
+                let (negative, path, _) = i.trait_.as_ref().unwrap();
+                let syn::Type::Path(owner) = i.self_ty.as_ref() else {
+                    self.gap = true;
+                    return;
+                };
+                if negative.is_some()
+                    || owner.qself.is_some()
+                    || i.generics.type_params().any(|param| {
+                        param.ident == owner.path.segments[0].ident
+                            || param.ident == path.segments[0].ident
+                    })
+                {
+                    self.gap = true;
+                    return;
+                }
+                if let (Some(tr), Some(ty)) = (qualify(module, path), qualify(module, &owner.path))
+                {
+                    self.implementations.push((row, tr, ty))
+                } else {
+                    self.gap = true
+                }
+            }
+            _ => {}
+        }
+    }
+    fn edges(
+        &self,
+        rows: &[Declaration],
+        s: &Scope,
+        c: &Cancellation,
+    ) -> Checked<(Vec<Edge>, bool)> {
+        let mut gap = self.gap;
+        let mut methods = BTreeMap::new();
+        for (i, d) in rows.iter().enumerate() {
+            if d.kind == "method" {
+                let key = (d.parent_id.as_deref().unwrap(), d.name.as_str());
+                if methods.insert(key, i).is_some() {
+                    return Ok((vec![], true));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        let mut pair = |a: usize, b: usize, forward, reverse| {
+            for (i, j, kind) in [(a, b, forward), (b, a, reverse)] {
+                if *self.docs[i] == s.document && intersects(s.visible, rows[i].selection) {
+                    out.push((i, j, kind));
+                }
+            }
+        };
+        for (i, tr, ty) in &self.implementations {
+            check(c)?;
+            let (Some(Some(t)), Some(Some(owner))) = (self.types.get(tr), self.types.get(ty))
+            else {
+                gap = true;
+                continue;
+            };
+            if rows[*t].kind != "trait" || !matches!(rows[*owner].kind.as_str(), "struct" | "enum")
+            {
+                gap = true;
+                continue;
+            }
+            pair(
+                *i,
+                *t,
+                RelationKind::Implements,
+                RelationKind::ImplementedBy,
+            );
+            let parent = rows[*i].symbol_id.as_str();
+            for (&(id, name), &m) in methods.range((parent, "")..) {
+                if id != parent {
+                    break;
+                }
+                if let Some(&target) = methods.get(&(rows[*t].symbol_id.as_str(), name)) {
+                    if self.shapes.get(&m) != self.shapes.get(&target) {
+                        gap = true;
+                        continue;
+                    }
+                    pair(
+                        m,
+                        target,
+                        RelationKind::Override,
+                        RelationKind::OverriddenBy,
+                    );
+                } else {
+                    gap = true
+                }
+            }
+        }
+        out.sort_by_key(|&(i, j, _)| (rows[i].selection, j));
+        Ok((out, gap))
+    }
+}
+fn partial(q: &HostedQuery) -> HostedResult<Relation> {
+    if q.cursor().is_some() {
+        return Err(Status::Stale);
+    }
+    Ok(Batch {
+        items: vec![],
+        next_cursor: None,
+        partial_reason: Some("Cannot establish a complete local Cargo module graph".into()),
+    })
+}
+pub(super) fn relations(
+    p: &RustProvider,
+    h: &Handle,
+    q: &HostedQuery,
+    c: &Cancellation,
+) -> HostedResult<Relation> {
+    let cap = p.budget(h, q, c)?;
+    let s = q.scope();
+    let root = url::Url::parse(&p.root).map_err(|_| Status::Error)?;
+    let mut docs = BTreeMap::new();
+    let mut hash = DefaultHasher::new();
+    (s.generation, s.revision, &s.document.uri).hash(&mut hash);
+    let files = crate::bounded_crate(32, cap, |path, left| {
+        if c.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let uri = root.join(path).map_err(|_| Error::Invalid)?.to_string();
+        if !uri.starts_with(&p.root) {
+            return Err(Error::Denied);
+        }
+        let snap = match h.read(&s.session_id, &uri) {
+            Ok(v) => v,
+            Err(Error::Missing) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if snap.revision != s.revision {
+            return Err(Error::Stale);
+        }
+        if snap.text.len() > left {
+            return Err(Error::BudgetExceeded);
+        }
+        (path, snap.version, &snap.text).hash(&mut hash);
+        docs.insert(
+            path.to_owned(),
+            Document {
+                uri,
+                version: snap.version,
+            },
+        );
+        Ok(Some(snap.text))
+    });
+    let files = match files {
+        Ok(files) => files,
+        Err(Error::Cancelled) => return Err(Status::Cancelled),
+        Err(Error::Stale) => return Err(Status::Stale),
+        Err(Error::BudgetExceeded) => return Err(Status::BudgetExceeded),
+        Err(_) => return partial(q),
+    };
+    if !docs.values().any(|d| *d == s.document) {
+        return partial(q);
+    }
+    let mut model = Model {
+        graph: Some(Graph::default()),
+        ..Default::default()
+    };
+    let multiple = files.contains_key("src/lib.rs") && files.contains_key("src/main.rs");
+    if multiple {
+        return partial(q);
+    }
+    super::parse_task(|| {
+        for (path, text) in &files {
+            let Some(src) = path
+                .strip_prefix("src/")
+                .and_then(|v| v.strip_suffix(".rs"))
+            else {
+                continue;
+            };
+            let module = match src {
+                "lib" | "main" => "crate".into(),
+                other => format!(
+                    "crate::{}",
+                    other
+                        .strip_suffix("/mod")
+                        .unwrap_or(other)
+                        .replace('/', "::")
+                ),
+            };
+            model.parse(s, &docs[path], text, &module, c)?;
+        }
+        Ok(())
+    })?;
+    p.budget(h, q, c)?;
+    if model.gap {
+        return partial(q);
+    }
+    let (edges, gap) = model.graph.as_ref().unwrap().edges(&model.rows, s, c)?;
+    check(c)?;
+    let graph = model.graph.as_ref().unwrap();
+    let endpoint = |i: usize| Endpoint {
+        document: (*graph.docs[i]).clone(),
+        selection: model.rows[i].selection,
+        symbol_id: model.rows[i].symbol_id.clone(),
+    };
+    page(
+        q,
+        hash.finish(),
+        edges.into_iter().map(|(i, j, kind)| Relation {
+            source: endpoint(i),
+            target: endpoint(j),
+            kind,
+            confidence: Confidence::Exact,
+        }),
+        gap,
+    )
+}
