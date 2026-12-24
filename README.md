@@ -2,6 +2,8 @@
 
 离线 Rust 导航原型，提供 Rust 库、CLI 和单根 stdio 服务。当前版本 0.1.0。遵循 [H1](docs/contract.md)，已链接 [锁定版本的 Core](docs/CORE_REVISION)。见 [发布和体积测量](docs/release.md)。
 
+本地候选分支验证 [Core 共享文件事实](docs/shared-rust.md)。当前 SDK 尚未推送，先按该文档准备精确提交的离线源码，再给下列 Cargo 命令添加局部配置。已发布 v0.1.0 不受影响。
+
 ## 构建与验证
 
 本地验证使用 Rust 1.97.1、edition 2024。在本仓根目录执行。首次环境需要预先通过 `cargo fetch --locked` 准备开发依赖。不要在被分析项目或夹具目录运行 Cargo。
@@ -37,7 +39,7 @@ $q.document.uri = ([uri](Resolve-Path fixtures/pair/app/src/main.rs).Path).Absol
 
 ### 嵌入入口
 
-当前锁定 Core ac5c76a。Q68–70 使用同一 RustProvider 的 [Hosted 结构和关系接口](docs/hosted-rust.md)，包括离线源码准备、预算与回退说明。
+当前候选锁定 Core 64d3ee84。Q68–70 使用同一 RustProvider 的 [Hosted 结构和关系接口](docs/hosted-rust.md)，包括离线源码准备、预算与回退说明。
 
 宿主已核实唯一目标配置时可用 `core::create_provider_with_targets`。未知、多目标或来源不可信时请使用默认入口。
 

@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use syn::{Item, UseTree};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum Kind {
     Struct,
     Field,
@@ -52,7 +52,7 @@ impl Kind {
         }
     }
 }
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Symbol {
     file: Arc<str>,
     path: String,
@@ -61,6 +61,7 @@ struct Symbol {
     end: usize,
 }
 // File identity is implicit. Each qualified path is stored only once per file.
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Occurrence {
     start: u32,
     end: u32,
@@ -72,7 +73,7 @@ impl Occurrence {
         (self.start as usize..self.end as usize).contains(&offset)
     }
 }
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Occurrences {
     rows: Vec<Occurrence>,
     names: Vec<Box<str>>,
@@ -112,8 +113,10 @@ impl Occurrences {
             .map(|r| (r, self.names[r.path as usize].as_ref()))
     }
 }
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Index {
+    #[serde(skip)]
+    isolate_misses: bool,
     relations: Option<Box<Relations>>,
     incomplete: bool,
     missing_dependencies: bool,
@@ -123,17 +126,22 @@ struct Index {
 
     defs: Vec<Symbol>,
     // Sorted handles borrow names from immutable file indexes, preserving source order for ties.
+    #[serde(skip)]
     by_path: Vec<(Arc<Index>, usize)>,
+    #[serde(skip)]
     features: Arc<Features>,
+    #[serde(skip)]
     parts: Map<String, Arc<Index>>,
+    #[serde(skip)]
     source: Option<Arc<str>>,
     filename: Arc<str>,
     module: String,
     base: String,
+    #[serde(skip)]
     lines: Vec<usize>,
 }
 // Most leaf files do not need import, cfg or implementation tables.
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Relations {
     private: BTreeSet<Arc<str>>,
     type_uses: Vec<(std::ops::Range<usize>, String)>,
@@ -189,7 +197,7 @@ impl Index {
                 .name("rust-parser".into())
                 .stack_size(8 * 1024 * 1024)
                 .spawn_scoped(scope, || {
-                    Self::parse_workspace(files, previous, features, parallel)
+                    Self::parse_workspace(files, previous, features, parallel, None)
                 })
                 .ok()
                 .and_then(|worker| worker.join().ok())
@@ -204,17 +212,30 @@ impl Index {
         previous: Option<&Index>,
         features: &Arc<Features>,
         parallel: bool,
+        prepared_manifest: Option<toml::Value>,
     ) -> Self {
+        use std::borrow::Cow;
         let mut idx = Self {
+            isolate_misses: prepared_manifest.is_some(),
             features: features.clone(),
             ..Default::default()
         };
+        let workspace = prepared_manifest.or_else(|| {
+            files
+                .get("Cargo.toml")
+                .and_then(|s| toml::from_str::<toml::Value>(s).ok())
+        });
         let mut packages = Map::new();
         for (file, text) in files
             .iter()
             .filter(|(f, _)| f.as_str() == "Cargo.toml" || f.ends_with("/Cargo.toml"))
         {
-            let Ok(m) = toml::from_str::<toml::Value>(text) else {
+            let parsed = if file == "Cargo.toml" {
+                workspace.as_ref().map(Cow::Borrowed)
+            } else {
+                toml::from_str::<toml::Value>(text).ok().map(Cow::Owned)
+            };
+            let Some(m) = parsed else {
                 idx.incomplete = true;
                 continue;
             };
@@ -238,9 +259,6 @@ impl Index {
                 (name, m),
             );
         }
-        let workspace = files
-            .get("Cargo.toml")
-            .and_then(|s| toml::from_str::<toml::Value>(s).ok());
         let members = workspace
             .as_ref()
             .and_then(|m| m.get("workspace")?.get("members")?.as_array());
@@ -537,10 +555,27 @@ impl Index {
                         .collect(),
                     ..Default::default()
                 };
-                part.parse(files, file, module, base);
-                // All spans are now byte offsets. Only the scoped parser thread
-                // owns this span table, so no host spans are invalidated.
-                proc_macro2::extra::invalidate_current_thread_spans();
+                // A warm shared query can bind the workspace on the caller.
+                // Never create or invalidate proc_macro2 spans on that thread.
+                if self.isolate_misses {
+                    let ok = std::thread::scope(|scope| {
+                        std::thread::Builder::new()
+                            .stack_size(8 * 1024 * 1024)
+                            .spawn_scoped(scope, || part.parse(files, file, module, base))
+                            .ok()
+                            .and_then(|worker| worker.join().ok())
+                            .is_some()
+                    });
+                    if !ok {
+                        return Arc::new(Index {
+                            incomplete: true,
+                            ..Default::default()
+                        });
+                    }
+                } else {
+                    part.parse(files, file, module, base);
+                    proc_macro2::extra::invalidate_current_thread_spans();
+                }
                 if let Some(tables) = &mut part.relations {
                     tables.children.shrink_to_fit()
                 }
@@ -551,32 +586,38 @@ impl Index {
     }
     fn parse(&mut self, files: &Files, file: &str, module: &str, base: &str) {
         let text = &files[file];
-        if let Ok(mut ast) = syn::parse_file(text) {
-            let target = self
-                .features
-                .target
-                .as_deref()
-                .filter(|_| self.configured_target);
-            let features = target.and_then(|t| t.features.as_ref()).or_else(|| {
-                self.features
-                    .by_crate
-                    .get(module.split("::").next().unwrap().trim_end_matches("#bin"))
-            });
-            if target.is_some() || features.is_some() {
-                config::select(&mut ast.items, config::Active { features, target });
-            }
-            syn::visit::Visit::visit_file(
-                &mut References {
-                    idx: self,
-                    module,
-                    shadowed_matches: ast.items.iter().any(shadows_matches),
-                },
-                &ast,
-            );
-            self.items(files, file, module, base, &ast.items);
+        if let Some(counter) = &self.features.counter {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Ok(ast) = syn::parse_file(text) {
+            self.analyze(files, file, module, base, ast);
         } else {
             self.incomplete = true
         }
+    }
+    fn analyze(&mut self, files: &Files, file: &str, module: &str, base: &str, mut ast: syn::File) {
+        let target = self
+            .features
+            .target
+            .as_deref()
+            .filter(|_| self.configured_target);
+        let features = target.and_then(|t| t.features.as_ref()).or_else(|| {
+            self.features
+                .by_crate
+                .get(module.split("::").next().unwrap().trim_end_matches("#bin"))
+        });
+        if target.is_some() || features.is_some() {
+            config::select(&mut ast.items, config::Active { features, target });
+        }
+        syn::visit::Visit::visit_file(
+            &mut References {
+                idx: self,
+                module,
+                shadowed_matches: ast.items.iter().any(shadows_matches),
+            },
+            &ast,
+        );
+        self.items(files, file, module, base, &ast.items);
     }
     fn items(&mut self, files: &Files, file: &str, module: &str, base: &str, items: &[Item]) {
         let manager = self.tauri && tauri::imported(items);

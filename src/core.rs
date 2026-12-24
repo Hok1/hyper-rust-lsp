@@ -8,7 +8,10 @@ use hyper_lsp_core::{
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
 
+mod shared;
+pub use shared::SharedRust;
 pub struct RustProvider {
+    shared: Option<shared::Connection>,
     host: Arc<dyn HostServices>,
     root: String,
     binding: Mutex<Option<Binding>>,
@@ -20,6 +23,7 @@ struct Binding {
     users: usize,
     _lease: Lease,
     engine: Provider,
+    continuation: Option<hosted::Continuation>,
 }
 
 pub fn create_provider(host: Arc<dyn HostServices>, root: &str) -> Result<RustProvider> {
@@ -47,6 +51,7 @@ pub fn create_provider_with_targets(
         return Err(Error::Invalid);
     }
     Ok(RustProvider {
+        shared: None,
         host,
         root: root.into(),
         binding: Mutex::new(None),
@@ -113,10 +118,22 @@ impl RustProvider {
         if !document_seen {
             return Err(Error::Missing);
         }
-        b.engine.bind_snapshot(files, r.revision);
+        if let Some(connection) = &self.shared {
+            let manifest = files.get("Cargo.toml").and_then(|s| toml::from_str(s).ok());
+            let seed = connection.seed(&files, manifest.as_ref(), &b.engine.features, c)?;
+            if h.revision() != r.revision {
+                return Err(Error::Stale);
+            }
+            b.engine.bind_shared(files, r.revision, &seed, manifest);
+        } else {
+            b.engine.bind_snapshot(files, r.revision);
+        }
         // Keep Core's original document version in the cursor identity.
         let q = serde_json::to_value(r).map_err(|_| Error::Invalid)?;
         let response = b.engine.query_snapshot(&q, || c.cancelled());
+        if self.shared.is_some() {
+            b.engine.clear_shared();
+        }
         if c.cancelled() {
             return Err(Error::Cancelled);
         }
@@ -162,13 +179,16 @@ impl LanguageProvider for RustProvider {
             let lease = self.host.reserve(lease_bytes)?;
             let mut engine = super::with_budget(&self.root, workspace, vec![], lease_bytes)
                 .map_err(|_| Error::Invalid)?;
-            Arc::make_mut(&mut engine.features).target = self.target.clone();
+            let features = Arc::make_mut(&mut engine.features);
+            features.target = self.target.clone();
+            features.counter = self.shared.as_ref().map(|s| s.counter.clone());
             *state = Some(Binding {
                 workspace: workspace.into(),
                 capacity: lease_bytes,
                 users: 1,
                 _lease: lease,
                 engine,
+                continuation: None,
             });
         }
         Ok(Handle {
@@ -219,9 +239,12 @@ impl LanguageProvider for RustProvider {
                 }
                 *state = None;
             } else {
+                b.continuation = None;
                 b.engine.bind_snapshot(Files::new(), h.revision());
             }
-            h.release(session);
+            if self.shared.as_ref().is_none_or(|s| s.owns_session) {
+                h.release(session);
+            }
         }
     }
 }

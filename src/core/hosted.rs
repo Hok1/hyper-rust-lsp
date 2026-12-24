@@ -1,6 +1,9 @@
+pub(super) mod facts;
 mod links;
 use super::RustProvider;
+pub(super) use facts::extract;
 use hyper_lsp_core::{Cancellation, Document, Handle, Position, Range, Status, hosted::*};
+pub(super) use links::Continuation;
 use std::{
     collections::BTreeSet,
     hash::{DefaultHasher, Hash, Hasher},
@@ -130,7 +133,14 @@ impl HostedProvider for RustProvider {
             trusted,
         ));
         let mut model = Model::default();
-        parse_task(|| model.parse(s, &s.document, &snap.text, "crate", c))?;
+        if let Some(shared) = &self.shared {
+            model.append(
+                shared.load(&s.document.uri, c).map_err(facts::status)?,
+                &s.document,
+            )?;
+        } else {
+            parse_task(|| model.parse(s, &s.document, &snap.text, "crate", c))?;
+        }
         self.budget(h, q, c)?;
         page(
             q,
@@ -154,7 +164,7 @@ struct File<'a> {
     model: &'a mut Model,
     text: &'a str,
     lines: Vec<usize>,
-    scope: &'a Scope,
+    workspace: &'a str,
     doc: std::sync::Arc<Document>,
     cancel: &'a Cancellation,
 }
@@ -172,13 +182,24 @@ impl Model {
             self.gap = true;
             return Ok(());
         };
+        self.visit(&s.workspace_id, doc, text, module, c, &ast)
+    }
+    fn visit(
+        &mut self,
+        workspace: &str,
+        doc: &Document,
+        text: &str,
+        module: &str,
+        c: &Cancellation,
+        ast: &syn::File,
+    ) -> Checked<()> {
         let mut file = File {
             model: self,
             text,
             lines: std::iter::once(0)
                 .chain(text.match_indices('\n').map(|(i, _)| i + 1))
                 .collect(),
-            scope: s,
+            workspace,
             doc: std::sync::Arc::new(doc.clone()),
             cancel: c,
         };
@@ -250,7 +271,7 @@ impl<'a> File<'a> {
         let id = format!(
             "rust:{:016x}",
             digest((
-                &self.scope.workspace_id,
+                self.workspace,
                 &self.doc.uri,
                 parent,
                 name.to_string(),

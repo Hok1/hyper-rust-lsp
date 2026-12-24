@@ -3,8 +3,9 @@ use hyper_lsp_core::{Confidence, Error};
 use std::collections::BTreeMap;
 
 type Edge = (usize, usize, RelationKind);
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Graph {
+    #[serde(skip)]
     pub docs: Vec<std::sync::Arc<Document>>,
     shapes: BTreeMap<usize, (usize, bool, usize, bool)>,
     types: BTreeMap<String, Option<usize>>,
@@ -32,6 +33,25 @@ fn qualify(module: &str, path: &syn::Path) -> Option<String> {
     Some(base)
 }
 impl Graph {
+    pub(super) fn merge(&mut self, other: Self, doc: &Document, offset: usize, n: usize) {
+        self.docs
+            .extend(std::iter::repeat_n(std::sync::Arc::new(doc.clone()), n));
+        self.shapes
+            .extend(other.shapes.into_iter().map(|(i, x)| (i + offset, x)));
+        for (name, id) in other.types {
+            self.types
+                .entry(name)
+                .and_modify(|v| *v = None)
+                .or_insert(id.map(|i| i + offset));
+        }
+        self.implementations.extend(
+            other
+                .implementations
+                .into_iter()
+                .map(|(i, tr, ty)| (i + offset, tr, ty)),
+        );
+        self.gap |= other.gap;
+    }
     pub fn method(&mut self, row: usize, sig: &Signature) {
         self.shapes.insert(
             row,
@@ -125,7 +145,19 @@ impl Graph {
                     break;
                 }
                 if let Some(&target) = methods.get(&(rows[*t].symbol_id.as_str(), name)) {
-                    if self.shapes.get(&m) != self.shapes.get(&target) {
+                    // Arity alone cannot prove an override during an incomplete
+                    // edit. Unresolved substitutions and aliases stay partial.
+                    let method = &rows[m];
+                    let declaration = &rows[target];
+                    if self.shapes.get(&m) != self.shapes.get(&target)
+                        || method.parameter_types != declaration.parameter_types
+                        || method.return_type != declaration.return_type
+                        || method.return_type.is_none()
+                        || method
+                            .parameter_types
+                            .as_ref()
+                            .is_none_or(|types| types.iter().any(Option::is_none))
+                    {
                         gap = true;
                         continue;
                     }
@@ -154,6 +186,30 @@ fn partial(q: &HostedQuery) -> HostedResult<Relation> {
         partial_reason: Some("Cannot establish a complete local Cargo module graph".into()),
     })
 }
+// Only one outstanding, explicitly leased relation continuation per binding.
+// A displaced page is reconstructible from Core facts. No AST or source is pinned.
+pub(in crate::core) struct Continuation {
+    scope: Scope,
+    key: u64,
+    rows: Vec<Relation>,
+    gap: bool,
+    _lease: hyper_lsp_core::Lease,
+}
+impl Continuation {
+    fn matches(&self, s: &Scope) -> bool {
+        let old = &self.scope;
+        old.revision == s.revision
+            && old.generation == s.generation
+            && old.session_id == s.session_id
+            && old.document == s.document
+            && old.visible == s.visible
+            && old.limit == s.limit
+            && old.workspace_id == s.workspace_id
+    }
+    fn batch(&self, q: &HostedQuery) -> HostedResult<Relation> {
+        page(q, self.key, self.rows.iter().cloned(), self.gap)
+    }
+}
 pub(super) fn relations(
     p: &RustProvider,
     h: &Handle,
@@ -162,11 +218,25 @@ pub(super) fn relations(
 ) -> HostedResult<Relation> {
     let cap = p.budget(h, q, c)?;
     let s = q.scope();
+    if p.shared.is_some() {
+        let mut state = p.binding.lock().map_err(|_| Status::Error)?;
+        let b = state.as_mut().ok_or(Status::Stale)?;
+        if q.cursor().is_some()
+            && let Some(saved) = b.continuation.as_ref().filter(|v| v.matches(s))
+        {
+            let batch = saved.batch(q)?;
+            if batch.next_cursor.is_none() {
+                b.continuation = None;
+            }
+            return Ok(batch);
+        }
+        b.continuation = None;
+    }
     let root = url::Url::parse(&p.root).map_err(|_| Status::Error)?;
     let mut docs = BTreeMap::new();
     let mut hash = DefaultHasher::new();
     (s.generation, s.revision, &s.document.uri).hash(&mut hash);
-    let files = crate::bounded_crate(32, cap, |path, left| {
+    let read = |path: &str, left: usize| {
         if c.cancelled() {
             return Err(Error::Cancelled);
         }
@@ -194,7 +264,23 @@ pub(super) fn relations(
             },
         );
         Ok(Some(snap.text))
-    });
+    };
+    let mut packets = BTreeMap::new();
+    let files = if let Some(shared) = &p.shared {
+        let mut remaining = MAX_ROWS;
+        crate::bounded::walk(32, cap, read, |path, _, _| {
+            let uri = root.join(path).map_err(|_| Error::Invalid)?.to_string();
+            let mut packet = shared.load(&uri, c)?;
+            let children = packet.children.take().ok_or(Error::Unavailable)?;
+            remaining = remaining
+                .checked_sub(packet.len())
+                .ok_or(Error::BudgetExceeded)?;
+            packets.insert(path.to_owned(), packet);
+            Ok(children)
+        })
+    } else {
+        crate::bounded_crate(32, cap, read)
+    };
     let files = match files {
         Ok(files) => files,
         Err(Error::Cancelled) => return Err(Status::Cancelled),
@@ -213,28 +299,35 @@ pub(super) fn relations(
     if multiple {
         return partial(q);
     }
-    super::parse_task(|| {
-        for (path, text) in &files {
-            let Some(src) = path
-                .strip_prefix("src/")
-                .and_then(|v| v.strip_suffix(".rs"))
-            else {
-                continue;
-            };
-            let module = match src {
-                "lib" | "main" => "crate".into(),
-                other => format!(
-                    "crate::{}",
-                    other
-                        .strip_suffix("/mod")
-                        .unwrap_or(other)
-                        .replace('/', "::")
-                ),
-            };
-            model.parse(s, &docs[path], text, &module, c)?;
+    if p.shared.is_some() {
+        for (path, packet) in packets {
+            check(c)?;
+            model.append(packet, &docs[&path])?;
         }
-        Ok(())
-    })?;
+    } else {
+        super::parse_task(|| {
+            for (path, text) in &files {
+                let Some(src) = path
+                    .strip_prefix("src/")
+                    .and_then(|v| v.strip_suffix(".rs"))
+                else {
+                    continue;
+                };
+                let module = match src {
+                    "lib" | "main" => "crate".into(),
+                    other => format!(
+                        "crate::{}",
+                        other
+                            .strip_suffix("/mod")
+                            .unwrap_or(other)
+                            .replace('/', "::")
+                    ),
+                };
+                model.parse(s, &docs[path], text, &module, c)?;
+            }
+            Ok(())
+        })?;
+    }
     p.budget(h, q, c)?;
     if model.gap {
         return partial(q);
@@ -247,15 +340,43 @@ pub(super) fn relations(
         selection: model.rows[i].selection,
         symbol_id: model.rows[i].symbol_id.clone(),
     };
-    page(
-        q,
-        hash.finish(),
-        edges.into_iter().map(|(i, j, kind)| Relation {
-            source: endpoint(i),
-            target: endpoint(j),
-            kind,
-            confidence: Confidence::Exact,
-        }),
-        gap,
-    )
+    let key = hash.finish();
+    let make = |(i, j, kind)| Relation {
+        source: endpoint(i),
+        target: endpoint(j),
+        kind,
+        confidence: Confidence::Exact,
+    };
+    if p.shared.is_some() && edges.len() > s.limit {
+        let endpoint_bytes = |i: usize| graph.docs[i].uri.len() + model.rows[i].symbol_id.len();
+        let bytes = std::mem::size_of::<Continuation>()
+            + s.workspace_id.len()
+            + s.session_id.len()
+            + s.document.uri.len()
+            + edges
+                .iter()
+                .map(|&(i, j, _)| {
+                    std::mem::size_of::<Relation>() + endpoint_bytes(i) + endpoint_bytes(j)
+                })
+                .sum::<usize>();
+        if bytes <= cap
+            && let Ok(lease) = h.host.reserve(bytes)
+        {
+            let saved = Continuation {
+                scope: s.clone(),
+                key,
+                rows: edges.into_iter().map(make).collect(),
+                gap,
+                _lease: lease,
+            };
+            let batch = saved.batch(q)?;
+            if batch.next_cursor.is_some() {
+                p.budget(h, q, c)?;
+                let mut state = p.binding.lock().map_err(|_| Status::Error)?;
+                state.as_mut().ok_or(Status::Stale)?.continuation = Some(saved);
+            }
+            return Ok(batch);
+        }
+    }
+    page(q, key, edges.into_iter().map(make), gap)
 }

@@ -1,0 +1,569 @@
+use hyper_lsp_core::{hosted::*, shared::*, *};
+use hyper_rust_lsp::core::{RustProvider, SharedRust};
+use std::{sync::Arc, time::Instant};
+
+const ROOT: &str = "file:///demo/";
+const LIB: &str = "file:///demo/src/lib.rs";
+const BASE: &str = "fn go(){} fn call(){go();}";
+fn saved(uri: &str, text: &str) -> Change {
+    Change::Saved {
+        uri: uri.into(),
+        text: text.into(),
+    }
+}
+fn doc(version: i64) -> Document {
+    Document {
+        uri: LIB.into(),
+        version,
+    }
+}
+fn query(p: &RustProvider, h: &Handle, id: &str, ver: i64, expected: &str) {
+    let r:Request=serde_json::from_value(serde_json::json!({"contract":"H1","requestId":"1","workspaceId":"W","sessionId":id,"revision":h.revision(),"document":{"uri":LIB,"version":ver},"operation":"definition","position":{"line":0,"character":21}})).unwrap();
+    let c = Cancellation::default();
+    let page = collect(p, h, &r, &c);
+    let hit = page.direct(&r).unwrap();
+    assert_eq!(hit.name, expected);
+    assert_eq!(hit.range.start.character, 3);
+    let generation = || h.revision();
+    let v = Hosted::new(h, id, &generation, Some(p));
+    let s = v.structure(&v.query("s", doc(ver), None, 1), &c);
+    assert_eq!(s.items[0].name, expected);
+    assert_eq!(s.items[0].selection.start.character, 3);
+    assert_eq!(
+        v.structure(&s.next_query("next").unwrap(), &c).items[0].name,
+        "call"
+    );
+}
+fn setup() -> (Runtime, SharedRust, Arc<Budget>) {
+    let budget = Arc::new(Budget::new(8 << 20));
+    let rt = Runtime::new("W", ROOT, budget.clone()).unwrap();
+    let rust = SharedRust::install(&rt, ROOT, "demo", 2 << 20).unwrap();
+    rt.apply(&[
+        saved("file:///demo/Cargo.toml", "[package]\nname='demo'"),
+        saved(LIB, BASE),
+    ])
+    .unwrap();
+    (rt, rust, budget)
+}
+#[test]
+fn real_entry_points_share_one_parse() {
+    let (_rt, rust, budget) = setup();
+    let (a, h) = rust.connect("a", 65536).unwrap();
+    let (b, k) = rust.connect("b", 65536).unwrap();
+    let t = Instant::now();
+    query(&a, &h, "a", 1, "go");
+    let cold = t.elapsed();
+    let t = Instant::now();
+    query(&b, &k, "b", 1, "go");
+    eprintln!(
+        "cold {cold:?} warm {:?} resident leases {} peak {}",
+        t.elapsed(),
+        budget.in_use(),
+        budget.peak()
+    );
+    assert_eq!(rust.parses(), 1);
+    a.release(&h, None, "done");
+    b.release(&k, None, "done");
+    assert_eq!(budget.in_use(), 0);
+}
+#[test]
+fn relations_share_ordinary_leafs_across_pages_and_rebind_changed_target() {
+    let (rt, rust, budget) = setup();
+    let api = "file:///demo/src/api.rs";
+    let src = "pub mod api; mod other { pub trait Read {fn read(&self);} }\nstruct S;\nimpl crate::api::Read for S {\n fn read(&self){}\n}";
+    rt.apply(&[
+        saved(LIB, src),
+        saved(api, "pub trait Read {\n fn read(&self);\n}"),
+    ])
+    .unwrap();
+    let (p, h) = rust.connect("a", 65536).unwrap();
+    let generation = || h.revision();
+    let v = Hosted::new(&h, "a", &generation, Some(&p));
+    let c = Cancellation::default();
+    let request = || v.query("r", doc(h.read("a", LIB).unwrap().version), None, 1);
+    let first = v.relations(&request(), &c);
+    assert_eq!(first.status, Status::Ok);
+    let next = first.next_query("n").unwrap();
+    let pinned = budget.in_use();
+    let second = v.relations(&next, &c);
+    assert!(
+        budget.in_use() < pinned,
+        "release continuation lease after last page"
+    );
+    assert_eq!(second.items[0].kind, RelationKind::Override);
+    assert_eq!(second.items[0].target.document.uri, api);
+    assert_eq!(
+        second.items[0].target.selection.start,
+        Position {
+            line: 1,
+            character: 4
+        }
+    );
+    assert_eq!(rust.parses(), 2);
+    rt.apply(&[saved(api, "pub trait Other {}")]).unwrap();
+    assert_eq!(v.relations(&next, &c).status, Status::Stale);
+    let changed = v.relations(&request(), &c);
+    assert_eq!(changed.status, Status::Partial);
+    assert!(changed.items.is_empty());
+    assert_eq!(rust.parses(), 3);
+}
+#[test]
+fn overlays_save_close_invalidation_and_foreign_provider() {
+    let (rt, rust, budget) = setup();
+    let other = Analysis {
+        provider: "other".into(),
+        version: 1,
+        config: "test".into(),
+    };
+    rt.install(other.clone(), 256, |_, _, _| Ok(vec![4]))
+        .unwrap();
+    let (a, h) = rust.connect("a", 65536).unwrap();
+    let (b, k) = rust.connect("b", 65536).unwrap();
+    let (clean, g) = rust.connect("c", 65536).unwrap();
+    let side = rt.session("side").unwrap();
+    let view = side.view(&other, LIB).unwrap();
+    let cancel = Cancellation::default();
+    let cached = side.facts(&view, &cancel).unwrap();
+    let edit = |id: &str, name: &str| Change::Edit {
+        session: id.into(),
+        document: doc(2),
+        text: BASE.replace("go", name).into(),
+    };
+    rt.apply(&[edit("a", "aa"), edit("b", "bb")]).unwrap();
+    for _ in 0..2 {
+        query(&a, &h, "a", 2, "aa");
+        query(&b, &k, "b", 2, "bb");
+        query(&clean, &g, "c", 1, "go");
+    }
+    assert_eq!(rust.parses(), 3);
+    let generation = || h.revision();
+    let v = Hosted::new(&h, "a", &generation, Some(&a));
+    let old = v.query("old", doc(2), None, 1);
+    rt.apply(&[
+        Change::Close {
+            session: "a".into(),
+            uri: LIB.into(),
+        },
+        saved(LIB, BASE),
+    ])
+    .unwrap();
+    assert_eq!(v.structure(&old, &cancel).status, Status::Stale);
+    query(&a, &h, "a", 1, "go");
+    a.release(&h, None, "closed");
+    query(&b, &k, "b", 2, "bb");
+    query(&clean, &g, "c", 1, "go");
+    assert_eq!(rust.parses(), 3);
+    rt.invalidate(rust.analysis(), &[LIB]).unwrap();
+    query(&clean, &g, "c", 1, "go");
+    assert_eq!(rust.parses(), 4);
+    assert!(Arc::ptr_eq(&cached, &side.facts(&view, &cancel).unwrap()));
+    let stop = Cancellation::default();
+    stop.cancel();
+    let current = || k.revision();
+    let v = Hosted::new(&k, "b", &current, Some(&b));
+    let q = v.query("cancel", doc(2), None, 5);
+    assert_eq!(v.structure(&q, &stop).status, Status::Cancelled);
+    assert_eq!(rust.parses(), 4);
+    rt.revoke();
+    assert!(v.structure(&q, &cancel).items.is_empty());
+    drop(cached);
+    b.release(&k, None, "close");
+    clean.release(&g, None, "close");
+    assert_eq!(budget.in_use(), 0);
+}
+
+#[test]
+fn inventory_pagination_and_missing_module() {
+    let (rt, rust, _) = setup();
+    let tail = "file:///demo/src/tail.rs";
+    let mut files = vec![
+        saved(LIB, "pub mod tail;"),
+        saved(tail, "pub struct Crossing; pub struct CrossingTwo;"),
+    ];
+    files.extend(
+        (0..254).map(|i| saved(&format!("{ROOT}src/filler{i}.rs"), "pub struct Crossing;")),
+    );
+    rt.apply(&files).unwrap();
+    let (p, h) = rust.connect("a", 65536).unwrap();
+    assert_eq!(h.list().len(), 257);
+    let search = |cursor: Option<String>| {
+        let r=serde_json::from_value(serde_json::json!({"contract":"H1","workspaceId":"W","requestId":"r","sessionId":"a","revision":h.revision(),"operation":"workspaceSymbol","query":"Crossing","limit":1,"cursor":cursor})).unwrap();
+        collect(&p, &h, &r, &Cancellation::default())
+    };
+    let first = search(None);
+    assert_eq!(first.items[0].uri, tail);
+    let second = search(first.next_cursor);
+    assert_eq!(second.items[0].name, "CrossingTwo");
+    assert_eq!(rust.parses(), 2);
+    rt.apply(&[Change::Deleted { uri: tail.into() }]).unwrap();
+    let missing = search(None);
+    assert_eq!(missing.status, Status::Partial);
+    assert!(missing.items.is_empty());
+    assert_eq!(rust.parses(), 2);
+}
+#[test]
+fn trusted_target_or_unknown_no_cfg_guess() {
+    use hyper_rust_lsp::core::TrustedLibraryTarget;
+    let (rt, _, _) = setup();
+    rt.apply(&[saved(
+        LIB,
+        r#"#[cfg(all(windows,feature="fast"))] fn go(){}
+#[cfg(all(windows,not(feature="fast")))] fn go(){}
+fn call(){go();}"#,
+    )])
+    .unwrap();
+    for (features, line) in [
+        (None, None),
+        (Some(Default::default()), Some(1)),
+        (Some(["fast".to_owned()].into_iter().collect()), Some(0)),
+    ] {
+        let target = TrustedLibraryTarget {
+            source: "fixture".into(),
+            package: "demo".into(),
+            library: "demo".into(),
+            triple: "x86_64-pc-windows-msvc".into(),
+            target_os: "windows".into(),
+            windows: true,
+            test: false,
+            features,
+        };
+        let shared =
+            SharedRust::install_with_targets(&rt, ROOT, "demo", 2 << 20, &[target]).unwrap();
+        let (p, h) = shared.connect("cfg", 65536).unwrap();
+        let req=serde_json::from_value(serde_json::json!({"contract":"H1","workspaceId":"W","sessionId":"cfg","requestId":"q","revision":h.revision(),"document":doc(1),"operation":"definition","position":{"line":2,"character":10}})).unwrap();
+        let c = Cancellation::default();
+        let page = collect(&p, &h, &req, &c);
+        assert_eq!(page.direct(&req).map(|d| d.range.start.line), line);
+        if line.is_none() {
+            assert_eq!(page.items.len(), 2);
+            assert!(
+                page.items
+                    .iter()
+                    .all(|i| i.confidence == Confidence::Inferred)
+            );
+        }
+        let generation = || h.revision();
+        let v = Hosted::new(&h, "cfg", &generation, Some(&p));
+        let rel = v.relations(&v.query("cfg", doc(1), None, 10), &c);
+        assert_eq!(rel.status, Status::Partial);
+        assert!(rel.items.is_empty());
+        assert_eq!(shared.parses(), 1);
+        p.release(&h, None, "close");
+    }
+}
+#[test]
+fn new_module_is_visible_only_in_its_session_until_saved() {
+    let (rt, rust, _) = setup();
+    rt.apply(&[saved(LIB, "pub mod fresh;")]).unwrap();
+    let fresh = "file:///demo/src/fresh.rs";
+    let (pa, a) = rust.connect("a", 65536).unwrap();
+    let (pb, b) = rust.connect("b", 65536).unwrap();
+    let (pc, c) = rust.connect("c", 65536).unwrap();
+    let edit = |id: &str, uri: &str, name: &str| Change::Edit {
+        session: id.into(),
+        document: Document {
+            uri: uri.into(),
+            version: 2,
+        },
+        text: format!("pub struct {name};").into(),
+    };
+    let search = |p: &RustProvider, h: &Handle, id: &str| {
+        let r=serde_json::from_value(serde_json::json!({"contract":"H1","workspaceId":"W","requestId":"r","sessionId":id,"revision":h.revision(),"operation":"workspaceSymbol","query":"Draft","limit":10})).unwrap();
+        let page = collect(p, h, &r, &Cancellation::default());
+        if page.items.is_empty() {
+            assert_eq!(page.status, Status::Partial);
+            None
+        } else {
+            assert_eq!(page.status, Status::Ok);
+            assert_eq!(page.items.len(), 1);
+            assert_eq!(page.items[0].uri, fresh);
+            Some(page.items[0].name.clone())
+        }
+    };
+    rt.apply(&[edit("a", fresh, "DraftA")]).unwrap();
+    assert_eq!(search(&pa, &a, "a").as_deref(), Some("DraftA"));
+    assert_eq!(search(&pb, &b, "b"), None);
+    assert_eq!(search(&pc, &c, "c"), None);
+    rt.apply(&[edit("b", fresh, "DraftB")]).unwrap();
+    assert_eq!(search(&pb, &b, "b").as_deref(), Some("DraftB"));
+    assert_eq!(search(&pa, &a, "a").as_deref(), Some("DraftA"));
+    assert_eq!(rust.parses(), 3);
+    assert!(
+        rt.apply(&[edit("a", "file:///other/src/fresh.rs", "DraftX")])
+            .is_err()
+    );
+    rt.apply(&[
+        saved(fresh, "pub struct DraftA;"),
+        Change::Close {
+            session: "a".into(),
+            uri: fresh.into(),
+        },
+    ])
+    .unwrap();
+    assert_eq!(search(&pc, &c, "c").as_deref(), Some("DraftA"));
+    assert_eq!(search(&pb, &b, "b").as_deref(), Some("DraftB"));
+    rt.apply(&[Change::Close {
+        session: "b".into(),
+        uri: fresh.into(),
+    }])
+    .unwrap();
+    assert_eq!(search(&pb, &b, "b").as_deref(), Some("DraftA"));
+    assert_eq!(rust.parses(), 4);
+}
+
+#[test]
+fn insufficient_extraction_lease_never_returns_empty_success() {
+    let budget = Arc::new(Budget::new(4096));
+    let rt = Runtime::new("W", ROOT, budget.clone()).unwrap();
+    let rust = SharedRust::install(&rt, ROOT, "demo", 8192).unwrap();
+    rt.apply(&[
+        saved(LIB, BASE),
+        saved("file:///demo/Cargo.toml", "[package]\nname='demo'"),
+    ])
+    .unwrap();
+    let (p, h) = rust.connect("a", 2048).unwrap();
+    let generation = || h.revision();
+    let view = Hosted::new(&h, "a", &generation, Some(&p));
+    let c = Cancellation::default();
+    assert_eq!(
+        view.structure(&view.query("s", doc(1), None, 1), &c).status,
+        Status::BudgetExceeded
+    );
+    let r=serde_json::from_value(serde_json::json!({"contract":"H1","workspaceId":"W","sessionId":"a","requestId":"x","revision":h.revision(),"operation":"documentSymbol","document":doc(1)})).unwrap();
+    let result = collect(&p, &h, &r, &c);
+    assert_eq!(result.status, Status::BudgetExceeded);
+    assert!(!result.complete);
+    assert_eq!(rust.parses(), 0);
+    p.release(&h, None, "done");
+    assert_eq!(budget.in_use(), 0);
+}
+
+#[test]
+fn concurrent_sessions_and_small_real_queries() {
+    let (_rt, rust, _) = setup();
+    let (a, h) = rust.connect("a", 65536).unwrap();
+    let (b, k) = rust.connect("b", 65536).unwrap();
+    let gate = std::sync::Barrier::new(2);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            gate.wait();
+            query(&a, &h, "a", 1, "go")
+        });
+        gate.wait();
+        query(&b, &k, "b", 1, "go");
+    });
+    let host = Arc::new(MemoryHost::new(
+        ROOT,
+        1 << 20,
+        1,
+        [
+            (LIB.into(), BASE.into()),
+            (
+                "file:///demo/Cargo.toml".into(),
+                "[package]\nname='demo'".into(),
+            ),
+        ]
+        .into(),
+    ));
+    let old = hyper_rust_lsp::core::create_provider(host, ROOT).unwrap();
+    let old_h = old.attach("W", serde_json::Value::Null, 65536).unwrap();
+    query(&old, &old_h, "a", 1, "go");
+    for (mode, p, handle) in [("legacy", &old, &old_h), ("shared", &a, &h)] {
+        let req=serde_json::from_value(serde_json::json!({
+            "contract":"H1","requestId":"1","workspaceId":"W","sessionId":"a","revision":handle.revision(),
+            "document":doc(1),"operation":"definition","position":{"line":0,"character":21}
+        })).unwrap();
+        let mut defs = Vec::new();
+        let mut outlines = Vec::new();
+        let generation = || handle.revision();
+        let v = Hosted::new(handle, "a", &generation, Some(p));
+        let c = Cancellation::default();
+        for _ in 0..15 {
+            let t = Instant::now();
+            let hit = collect(p, handle, &req, &c);
+            defs.push(t.elapsed());
+            assert_eq!(hit.direct(&req).unwrap().range.start.character, 3);
+            let t = Instant::now();
+            let page = v.structure(&v.query("outline", doc(1), None, 1), &c);
+            let next = v.structure(&page.next_query("next").unwrap(), &c);
+            outlines.push(t.elapsed());
+            assert_eq!(next.items[0].name, "call");
+        }
+        defs.sort();
+        outlines.sort();
+        eprintln!(
+            "{mode} definition median {:?}, two Hosted pages median {:?}",
+            defs[7], outlines[7]
+        );
+    }
+    let mut shared = Vec::new();
+    let mut legacy = Vec::new();
+    for _ in 0..15 {
+        let start = Instant::now();
+        query(&old, &old_h, "a", 1, "go");
+        legacy.push(start.elapsed());
+        let start = Instant::now();
+        query(&a, &h, "a", 1, "go");
+        shared.push(start.elapsed());
+    }
+    shared.sort();
+    legacy.sort();
+    eprintln!(
+        "15 warm definition + 2 outline pages median legacy {:?} shared {:?}",
+        legacy[7], shared[7]
+    );
+    assert_eq!(rust.parses(), 1);
+}
+
+#[test]
+fn borrowed_host_session_survives_rust_release() {
+    let (rt, rust, _) = setup();
+    let session = rt.session("host").unwrap();
+    let (p, h) = rust.bind(session.clone(), 65536).unwrap();
+    query(&p, &h, "host", 1, "go");
+    p.release(&h, Some("host"), "detach rust");
+    p.release(&h, None, "detach rust");
+    assert_eq!(
+        session.handle().read("host", LIB).unwrap().text.as_ref(),
+        BASE
+    );
+}
+
+#[test]
+fn same_arity_incompatible_method_is_not_an_exact_override() {
+    let (rt, rust, _) = setup();
+    rt.apply(&[saved(
+        LIB,
+        "trait T {fn f(&self,x:u8);} struct S; impl T for S {fn f(&self,x:u32){}}",
+    )])
+    .unwrap();
+    let (p, h) = rust.connect("a", 65536).unwrap();
+    let generation = || h.revision();
+    let v = Hosted::new(&h, "a", &generation, Some(&p));
+    let page = v.relations(
+        &v.query("changes", doc(1), None, 10),
+        &Cancellation::default(),
+    );
+    assert!(
+        page.items
+            .iter()
+            .all(|i| !matches!(i.kind, RelationKind::Override | RelationKind::OverriddenBy))
+    );
+    assert_eq!(page.status, Status::Partial);
+}
+
+#[test]
+fn repository_pair_fixture_matches_cross_file_locations() {
+    let rt = Runtime::new("W", ROOT, Arc::new(Budget::new(8 << 20))).unwrap();
+    let rust = SharedRust::install(&rt, ROOT, "pair_api", 2 << 20).unwrap();
+    let model = "file:///demo/src/model.rs";
+    rt.apply(&[
+        saved(
+            "file:///demo/Cargo.toml",
+            include_str!("../fixtures/pair/api/Cargo.toml"),
+        ),
+        saved(LIB, include_str!("../fixtures/pair/api/src/lib.rs")),
+        saved(model, include_str!("../fixtures/pair/api/src/model.rs")),
+    ])
+    .unwrap();
+    let (p, h) = rust.connect("s", 65536).unwrap();
+    let r=serde_json::from_value(serde_json::json!({"contract":"H1","workspaceId":"W","requestId":"pair","sessionId":"s","revision":h.revision(),"operation":"definition","document":doc(1),"position":{"line":1,"character":17}})).unwrap();
+    let c = Cancellation::default();
+    let page = collect(&p, &h, &r, &c);
+    let hit = page.direct(&r).unwrap();
+    assert_eq!(hit.uri, model);
+    assert_eq!(hit.name, "Render");
+    assert_eq!(
+        hit.range.start,
+        Position {
+            line: 0,
+            character: 10
+        }
+    );
+    let generation = || h.revision();
+    let v = Hosted::new(&h, "s", &generation, Some(&p));
+    let rows = v.structure(
+        &v.query(
+            "model",
+            Document {
+                uri: model.into(),
+                version: 1,
+            },
+            None,
+            20,
+        ),
+        &c,
+    );
+    assert_eq!(rows.items[0].selection, hit.range);
+    assert_eq!(rows.items[1].name, "draw");
+    assert_eq!(rust.parses(), 2);
+}
+
+#[test]
+fn real_config_source_agrees_on_qualified_definition_and_selection() {
+    let (rt, rust, _) = setup();
+    let uri = "file:///demo/src/config.rs";
+    let code = include_str!("../src/config.rs");
+    let src = "pub mod config;\nfn accept(_: config::TrustedLibraryTarget) {}";
+    rt.apply(&[saved(LIB, src), saved(uri, code)]).unwrap();
+    let (p, h) = rust.connect("a", 65536).unwrap();
+    let c = Cancellation::default();
+    let r=serde_json::from_value(serde_json::json!({"contract":"H1","workspaceId":"W","requestId":"actual","sessionId":"a","revision":h.revision(),"operation":"definition","document":doc(1),"position":{"line":1,"character":22}})).unwrap();
+    let page = collect(&p, &h, &r, &c);
+    let hit = page.direct(&r).unwrap();
+    let expected = code
+        .lines()
+        .position(|l| l.starts_with("pub struct TrustedLibraryTarget "))
+        .unwrap() as u32;
+    assert_eq!(hit.uri, uri);
+    assert_eq!(
+        hit.range.start,
+        Position {
+            line: expected,
+            character: 11
+        }
+    );
+    let generation = || h.revision();
+    let v = Hosted::new(&h, "a", &generation, Some(&p));
+    let rows = v.structure(
+        &v.query(
+            "config",
+            Document {
+                uri: uri.into(),
+                version: 1,
+            },
+            None,
+            100,
+        ),
+        &c,
+    );
+    assert!(
+        rows.items
+            .iter()
+            .any(|item| item.name == "TrustedLibraryTarget" && item.selection == hit.range)
+    );
+    assert_eq!(rust.parses(), 2);
+    rt.apply(&[saved(uri, "pub struct Different;")]).unwrap();
+    assert_eq!(collect(&p, &h, &r, &c).status, Status::Stale);
+    assert_eq!(rust.parses(), 2);
+}
+
+#[test]
+fn oversized_hosted_signature_does_not_drop_h1_navigation() {
+    let (rt, rust, _) = setup();
+    rt.apply(&[saved(LIB, &format!("fn go({}){{}}", " ".repeat(8200)))])
+        .unwrap();
+    let (p, h) = rust.connect("a", 65536).unwrap();
+    let c = Cancellation::default();
+    let r=serde_json::from_value(serde_json::json!({"contract":"H1","workspaceId":"W","requestId":"q","sessionId":"a","revision":h.revision(),"operation":"documentSymbol","document":doc(1)})).unwrap();
+    let page = collect(&p, &h, &r, &c);
+    assert_eq!(page.status, Status::Ok);
+    assert_eq!(page.items[0].name, "go");
+    let generation = || h.revision();
+    let v = Hosted::new(&h, "a", &generation, Some(&p));
+    assert_eq!(
+        v.structure(&v.query("large", doc(1), None, 10), &c).status,
+        Status::BudgetExceeded
+    );
+    assert_eq!(rust.parses(), 1);
+}

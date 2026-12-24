@@ -3,7 +3,7 @@ use syn::{Meta, Token, punctuated::Punctuated};
 
 /// Host-verified cfg facts for one root package library. Never deserialize from
 /// workspace files. Unknown feature selection is distinct from an empty set.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize)]
 pub struct TrustedLibraryTarget {
     pub source: String,
     pub package: String,
@@ -26,6 +26,7 @@ impl TrustedLibraryTarget {
 }
 #[derive(Clone, Default)]
 pub(crate) struct Features {
+    pub counter: Option<Arc<std::sync::atomic::AtomicUsize>>,
     pub by_crate: Map<String, BTreeSet<String>>,
     pub target: Option<Arc<TrustedLibraryTarget>>,
 }
