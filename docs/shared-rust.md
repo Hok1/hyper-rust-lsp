@@ -1,6 +1,6 @@
-# Rust 共享文件事实 · Windows x64 v0.1.1
+# Rust 共享文件事实 · Windows x64 v0.1.2
 
-基于 Rust v0.1.0 f72191734a039e792916dda49492cf7e59f79dcf。Cargo.toml、Cargo.lock、docs/CORE_REVISION 固定 Core c858cb3d92c7a27d12889955dde39d75f1a446bd。默认不启用 SQLite。
+基于 Rust v0.1.0 f72191734a039e792916dda49492cf7e59f79dcf。Cargo.toml、Cargo.lock、docs/CORE_REVISION 固定 Core ed86aef4d103926b6fc4e886313b61a19bd41fe3。默认不启用 SQLite。
 
 ## 复现
 
@@ -32,7 +32,7 @@ $cache 表示已创建、仅当前用户可访问、工程外且本次授权专�
 
 宿主通过 Runtime::apply 输入已授权内容。多语言共用的连接应调用 SharedRust::bind 并传入同一 Runtime 已创建的 Arc<Session>。Rust 检查 scope，宿主仍须保证实例来源。Rust release 仅释放借用方资源。Rust 单独拥有连接时可以使用 connect。不要为同一 ID 重复调用 Runtime::session。查询走 collect 或 Hosted，generation 和请求 revision 从当前句柄取得。宿主负责编辑、关闭、保存、撤权与依赖失效。见 [可运行测试](../tests/shared.rs)。
 
-Core 的单文件提取器在一次 syn 解析中生成两段独立可读的事实，导航使用定义、引用、导入和待绑定模块信息，Hosted 使用完整声明、签名、层级与关系端点。编码 v3 采用四字节小端偏移和两段 JSON，不包含文件正文、完整 AST 或连接对象。可信输入仅限同一注册器产生的进程内事实。文件提取按输入字节数乘 128 加 4096 做预检，输出容量上限为工作租约的一半。这是估算，未计量所有分配器、线程栈及瞬时对象。
+Core 的单文件提取器在一次 syn 解析中生成两段独立可读的事实，导航使用定义、引用、导入和待绑定模块信息，Hosted 使用完整声明、签名、层级与关系端点。编码 v4 采用四字节小端偏移和两段 JSON，不包含文件正文、完整 AST 或连接对象。可信输入仅限同一注册器产生的进程内事实。文件提取按输入字节数乘 128 加 4096 做预检，输出容量上限为工作租约的一半。这是估算，未计量所有分配器、线程栈及瞬时对象。
 
 Rust 在查询时结合已授权清单、文件集合和配置解析模块歧义。H1 文件事实 v4 延迟绑定模块名、相对路径和 Tauri 证据，支持多包、二进制目标和显式模块路径。查询按当前清单及可达模块绑定，未知 cfg 模块降级。已配置特定库目标时，不能套用该配置的包或二进制保留原解析路径，回退也计入 parses。旧分区需冷提取一次。每次查询仍枚举授权文件，组装后释放查询索引。旧 Provider 与 stdio 保留兼容实现，index 和 query 使用共享路径。
 

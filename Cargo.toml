@@ -1,6 +1,6 @@
 [package]
 name="hyper-rust-lsp"
-version="0.1.1"
+version="0.1.2"
 edition="2024"
 license="MIT"
 publish=false
@@ -19,4 +19,4 @@ serde={version="1",features=["derive","rc"]}
 toml={version="0.9",default-features=false,features=["parse","serde","std"]}
 url="2"
 percent-encoding="2"
-hyper-lsp-core = { git = "https://github.com/Hok1/hyper-lsp-core", rev = "c858cb3d92c7a27d12889955dde39d75f1a446bd", default-features = false }
+hyper-lsp-core = { git = "https://github.com/Hok1/hyper-lsp-core", rev = "ed86aef4d103926b6fc4e886313b61a19bd41fe3", default-features = false }
