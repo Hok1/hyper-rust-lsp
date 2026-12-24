@@ -24,3 +24,14 @@ python scripts/measure.py <native-target-triple>
 等 Core 发布契约确认且 main 的 Rust 推送 CI 全绿后，从 main 手动触发 Publish verified Rust binaries，输入该次 CI 的 run_id 和尚未占用的版本标签。工作流核对来源、提交、版本、平台、资产大小与摘要，从相同 CI 产物创建新 Release。不会重编译或覆盖已有版本。
 
 下载所需平台的 .tar.xz 和 SHA256SUMS，匹配 SHA-256 后执行 tar -xf 解包，在本地运行 hyper-rust-lsp --version。GitHub 自动生成的源码归档与二进制分开计量。
+
+## 源码交付与校验
+
+发行附带 hyper-rust-lsp-vX.Y.Z-source.tar.gz。git archive 直接从同一个 SHA 导出，发布前核对 Cargo.toml、Cargo.lock 和全部 Rust 源文件。解包可用作路径依赖。保留 Core 的 Git 修订，避免 cargo package 将它改写为 crates.io 依赖。首次准备锁定依赖后即可离线构建。manifest.json 记录源包、平台包和各测量报告的字节数及摘要。SHA256SUMS 也覆盖 manifest.json。
+
+~~~sh
+sha256sum -c SHA256SUMS
+gh workflow run publish.yml --ref main -f run_id=SUCCESSFUL_PUSH_RUN_ID -f tag=v0.1.0
+~~~
+
+第一条在完整下载目录运行。第二条仅供维护者在通过门禁后使用，版本与运行编号按实际替换。

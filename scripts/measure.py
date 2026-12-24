@@ -137,6 +137,13 @@ def main():
         "core": Path("docs/CORE_REVISION").read_text().strip(),
     }
     assert info["core"] in Path("Cargo.lock").read_text()
+    # The output is distributed publicly. Replace absolute runner paths in diagnostics.
+    os.environ["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(
+        [
+            f"--remap-path-prefix={Path.cwd()}=/workspace",
+            f"--remap-path-prefix={Path.home()}=/builder",
+        ]
+    )
     licenses = notices()
     rows = []
     best = None
@@ -174,6 +181,9 @@ def main():
         base = Path("target/release")
         exe = base / (NAME + EXE)
         binary = exe.read_bytes()
+        for private in (str(Path.home()), str(Path.cwd())):
+            if private.encode() in binary or private.encode("utf-16-le") in binary:
+                raise RuntimeError("Unmapped runner path in CLI")
         smoke(exe, version)
         hosts = [base / "examples" / (n + EXE) for n in ("host_base", "host_rust")]
         assert [output(h) for h in hosts] == ["0 0", "5 4"]

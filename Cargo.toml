@@ -4,6 +4,8 @@ version="0.1.0"
 edition="2024"
 license="MIT"
 publish=false
+description="Offline Rust navigation library and CLI with Hyper LSP Core integration"
+repository="https://github.com/Hok1/hyper-rust-lsp"
 [features]
 default = ["syn/default"]
 serial-init = []

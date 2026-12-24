@@ -2,7 +2,9 @@
 
 import hashlib
 import json
+import subprocess
 import sys
+import tarfile
 from pathlib import Path
 
 import tomllib
@@ -14,6 +16,28 @@ assert tag == sys.argv[2]
 out = Path("release-assets")
 out.mkdir()
 reports = Path("reports")
+core = Path("docs/CORE_REVISION").read_text().strip()
+assert subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() == sha
+source = f"hyper-rust-lsp-{tag}-source.tar.gz"
+# Preserve the pinned Git rev. cargo package would replace it with a registry dependency.
+subprocess.run(
+    [
+        "git",
+        "archive",
+        "--format=tar.gz",
+        f"--prefix=hyper-rust-lsp-{version}/",
+        f"--output={out / source}",
+        sha,
+    ],
+    check=True,
+)
+with tarfile.open(out / source) as archive:
+    for path in [Path("Cargo.toml"), Path("Cargo.lock"), *Path("src").rglob("*.rs")]:
+        assert (
+            archive.extractfile(f"hyper-rust-lsp-{version}/{path.as_posix()}").read()
+            == path.read_bytes()
+        )
+platforms = {source: "source"}
 notes = [
     f"hyper-rust-lsp {version} · {sha}",
     "",
@@ -27,6 +51,8 @@ for target in [
     "x86_64-apple-darwin",
 ]:
     name = f"hyper-rust-lsp-{tag}-{target}.tar.xz"
+    platforms[name] = target
+    platforms[target + ".json"] = target
     record = json.loads((reports / (target + ".json")).read_text())
     assert (
         record["asset"] == name
@@ -65,8 +91,31 @@ notes.extend(
         "Native CLI and stdio server. Extract with `tar -xf` and run `hyper-rust-lsp --version`.",
         "Each JSON records all tested profiles and the Core revision. The archive target is <1,000,000 bytes. Linked delta compares two minimal hosts, not a Desktop measurement. Source archives are separate.",
         "",
-        "Checksums cover binaries and measurement reports.",
+        f"Rust source with pinned Core dependency: {source} ({(out / source).stat().st_size} B).",
+        f"Core: {core}. CI: https://github.com/Hok1/hyper-rust-lsp/actions/runs/{sys.argv[3]}",
+        "Checksums cover binaries, source, measurement reports and manifest.",
     ]
+)
+assets = [
+    {
+        "name": name,
+        "target": target,
+        "bytes": (out / name).stat().st_size,
+        "sha256": hashlib.sha256((out / name).read_bytes()).hexdigest(),
+    }
+    for name, target in platforms.items()
+]
+manifest = {
+    "crate": "hyper-rust-lsp",
+    "version": version,
+    "tag": tag,
+    "commit": sha,
+    "sdk_pin": core,
+    "ci_run": sys.argv[3],
+    "assets": assets,
+}
+(out / "manifest.json").write_text(
+    json.dumps(manifest, indent=2) + "\n", encoding="utf8"
 )
 (out / "SHA256SUMS").write_text(
     "".join(
