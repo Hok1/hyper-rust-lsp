@@ -63,6 +63,44 @@ impl RustProvider {
         Arc::ptr_eq(&self.host, &h.host)
     }
     fn run(&self, h: &Handle, r: &Request, c: &Cancellation) -> Result<Page> {
+        let q = serde_json::to_value(r).map_err(|_| Error::Invalid)?;
+        let response = self.with_snapshot(h, r, c, |engine| {
+            engine.query_snapshot(&q, || c.cancelled())
+        })?;
+        serde_json::from_value(response).map_err(|_| Error::Invalid)
+    }
+    /// Count the same scoped definitions as workspaceSymbol without paging.
+    pub fn index_summary(
+        &self,
+        h: &Handle,
+        session: &str,
+        c: &Cancellation,
+    ) -> Result<(usize, bool)> {
+        let request = Request {
+            contract: "H1".into(),
+            workspace_id: h.workspace.clone(),
+            session_id: session.into(),
+            revision: h.revision(),
+            request_id: "index".into(),
+            operation: Operation::WorkspaceSymbol,
+            query: Some(String::new()),
+            document: None,
+            position: None,
+            limit: None,
+            cursor: None,
+            include_declaration: None,
+        };
+        self.with_snapshot(h, &request, c, |engine| {
+            (engine.symbol_count(), engine.is_complete())
+        })
+    }
+    fn with_snapshot<T>(
+        &self,
+        h: &Handle,
+        r: &Request,
+        c: &Cancellation,
+        query: impl FnOnce(&Provider) -> T,
+    ) -> Result<T> {
         if !self.owns(h) || h.workspace != r.workspace_id {
             return Err(Error::Denied);
         }
@@ -128,16 +166,17 @@ impl RustProvider {
         } else {
             b.engine.bind_snapshot(files, r.revision);
         }
-        // Keep Core's original document version in the cursor identity.
-        let q = serde_json::to_value(r).map_err(|_| Error::Invalid)?;
-        let response = b.engine.query_snapshot(&q, || c.cancelled());
+        let response = query(&b.engine);
         if self.shared.is_some() {
             b.engine.clear_shared();
         }
         if c.cancelled() {
             return Err(Error::Cancelled);
         }
-        serde_json::from_value(response).map_err(|_| Error::Invalid)
+        if h.revision() != r.revision {
+            return Err(Error::Stale);
+        }
+        Ok(response)
     }
 }
 impl LanguageProvider for RustProvider {

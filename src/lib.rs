@@ -147,7 +147,7 @@ struct Relations {
     type_uses: Vec<(std::ops::Range<usize>, String)>,
     conditional: BTreeSet<String>,
     conditional_impls: BTreeSet<usize>,
-    guards: Map<String, Vec<(std::ops::Range<usize>, String)>>,
+    guards: Map<String, Vec<(std::ops::Range<usize>, std::ops::Range<usize>)>>,
     implementations: Vec<(String, Symbol)>,
     uncertain_imports: BTreeSet<String>,
     unresolved_globs: BTreeSet<String>,
@@ -765,7 +765,11 @@ impl Index {
                                 .guards
                                 .entry(file.into())
                                 .or_default()
-                                .push((range, m.tokens.to_string()));
+                                .push((
+                                    range,
+                                    m.delimiter.span().open().byte_range().end
+                                        ..m.delimiter.span().close().byte_range().start,
+                                ));
                         }
                     }
                 }
@@ -1081,7 +1085,7 @@ impl Index {
             .get(file)?
             .iter()
             .find(|(r, _)| r.contains(&offset))
-            .map(|(_, g)| g.as_str())
+            .and_then(|(_, g)| self.parts.get(file)?.source.as_ref()?.get(g.clone()))
     }
     fn candidate(&self, defs: &[Symbol], file: &str, text: &str, p: &Value) -> bool {
         self.offset_at(file, text, p).is_some_and(|i| {
@@ -1311,7 +1315,11 @@ impl<'ast> syn::visit::Visit<'ast> for Calls<'_> {
                     .guards
                     .entry(file)
                     .or_default()
-                    .push((range, m.tokens.to_string()));
+                    .push((
+                        range,
+                        m.delimiter.span().open().byte_range().end
+                            ..m.delimiter.span().close().byte_range().start,
+                    ));
             }
         }
         syn::visit::visit_local(self, l);

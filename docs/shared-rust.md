@@ -1,18 +1,30 @@
-# Rust 共享文件事实 · Windows x64 本地候选
+# Rust 共享文件事实 · Windows x64 v0.1.1
 
-基于 Rust v0.1.0 f72191734a039e792916dda49492cf7e59f79dcf。Cargo.toml、Cargo.lock、docs/CORE_REVISION 固定 Core 64d3ee84c6891f454077a622d8148971106ce01d，关闭 Core 默认功能。此提交仅供本地协调，不覆盖已发布版本。
+基于 Rust v0.1.0 f72191734a039e792916dda49492cf7e59f79dcf。Cargo.toml、Cargo.lock、docs/CORE_REVISION 固定 Core c858cb3d92c7a27d12889955dde39d75f1a446bd。默认不启用 SQLite。
 
 ## 复现
 
-在 Rust 仓根目录执行。Python 3.11.4 以上，Core 本地仓须含完整提交。首次执行脚本将指定提交通过 git archive 导出到被忽略的 target 目录并计算文件摘要。已有对应快照时跳过导出。源码替换仅对以下显式指定配置的命令生效。还原只需停止传入该配置，远端需先具备该提交才能正常拉取。
+Windows 发布 CLI 编入 sqlite 特性，默认只在内存分析。所有编辑器请求使用宿主 Runtime，无需额外进程。
 
 ~~~powershell
-python scripts/local-core.py ../hyper-lsp-core
-cargo --config target/phase2.toml tree --offline --locked -i hyper-lsp-core
-cargo fmt --all -- --check
-cargo --config target/phase2.toml clippy -j1 --offline --locked --lib --test shared -- -D warnings
-cargo --config target/phase2.toml test --offline --locked -j1 --test shared --test core --test batches --test hosted --test process --test navigation -- --test-threads=1 --nocapture
+cargo fetch --locked
+cargo tree --features sqlite -i hyper-lsp-core --locked --offline
+cargo test --offline --locked -j1 --features sqlite --test shared --test persisted -- --test-threads=1 --nocapture
+cargo build --locked --offline --features sqlite --bin hyper-rust-lsp
 ~~~
+
+## 跨进程复用
+
+宿主按工作区、工作树、规范根与授权代次生成唯一 scope，使用同一 Arc<Budget>。Runtime::new 使用内存。Windows 上启用 sqlite 后可使用 Runtime::open_cached，所有语言共用同一实例。每次启动重新确认并提供当前已保存内容。只把草稿作为 Edit 输入。先停止派发与展示，再调用 try_revoke 撤权。正常结束释放所有运行时和连接引用。禁止从缓存恢复授权或枚举工作区。
+
+$cache 表示已创建、仅当前用户可访问、工程外且本次授权专用的绝对目录。index 使用 cli 工作区，query 使用请求的 workspaceId。scope 不同时使用不同目录。授权变更或异常退出后不要复用原目录。省略 --cache-dir 走内存，或重新授权后使用新私有目录。单次命令仍接收 revision 1。
+
+~~~powershell
+./target/debug/hyper-rust-lsp.exe index --root fixtures/pair/api --cache-dir $cache --cache-stats --json
+./target/debug/hyper-rust-lsp.exe index --root fixtures/pair/api --cache-dir $cache --cache-stats --json
+~~~
+
+预计首次 parses=2，重启 hits=2、parses=0。hits 仅表示磁盘命中。--cache-stats 将统计写入 stderr。命令行输入上限 20,000,000 B，总显式预算 64 MiB，提取预留 32 MiB，数据库额度 100,000,000 B。见 [重启与隔离测试](../tests/persisted.rs)。SQLite 及跨语言缓存由 Core 管理。缓存保留标识符与引用信息，须按私有数据管理。cfg 和显示签名使用源范围，在当前授权文本上还原。
 
 ## 入口和所有权
 
@@ -20,15 +32,15 @@ cargo --config target/phase2.toml test --offline --locked -j1 --test shared --te
 
 宿主通过 Runtime::apply 输入已授权内容。多语言共用的连接应调用 SharedRust::bind 并传入同一 Runtime 已创建的 Arc<Session>。Rust 检查 scope，宿主仍须保证实例来源。Rust release 仅释放借用方资源。Rust 单独拥有连接时可以使用 connect。不要为同一 ID 重复调用 Runtime::session。查询走 collect 或 Hosted，generation 和请求 revision 从当前句柄取得。宿主负责编辑、关闭、保存、撤权与依赖失效。见 [可运行测试](../tests/shared.rs)。
 
-Core 的单文件提取器在一次 syn 解析中生成两段独立可读的事实，导航使用定义、引用、导入和待绑定模块信息，Hosted 使用完整声明、签名、层级与关系端点。编码 v2 采用四字节小端偏移和两段 JSON，不包含文件正文、完整 AST 或连接对象。可信输入仅限同一注册器产生的进程内事实。文件提取按输入字节数乘 128 加 4096 做预检，输出容量上限为工作租约的一半。这是估算，未计量所有分配器、线程栈及瞬时对象。
+Core 的单文件提取器在一次 syn 解析中生成两段独立可读的事实，导航使用定义、引用、导入和待绑定模块信息，Hosted 使用完整声明、签名、层级与关系端点。编码 v3 采用四字节小端偏移和两段 JSON，不包含文件正文、完整 AST 或连接对象。可信输入仅限同一注册器产生的进程内事实。文件提取按输入字节数乘 128 加 4096 做预检，输出容量上限为工作租约的一半。这是估算，未计量所有分配器、线程栈及瞬时对象。
 
-Rust 在查询时结合已授权清单、文件集合和配置解析模块歧义。H1 共享路径面向标准根库及常规模块。工作区多包、二进制目标、Tauri、路径覆盖等不匹配上下文仍由原解析器处理，回退解析也计入 parses。每次查询仍枚举授权文件，组装后释放查询索引。旧 Provider 和独立 CLI 保持原实现。
+Rust 在查询时结合已授权清单、文件集合和配置解析模块歧义。H1 共享路径面向标准根库及常规模块。工作区多包、二进制目标、Tauri、路径覆盖等不匹配上下文仍由原解析器处理，回退解析也计入 parses。每次查询仍枚举授权文件，组装后释放查询索引。旧 Provider 与 stdio 保留兼容实现，index 和 query 使用共享路径。
 
 Hosted 关系保留 32 文件、1 MiB 输入和 2048 行限制。模块发现和关系求解读取相同文件事实。每个绑定至多保留一份有独立租约的关系续页，绑定完整查询范围、版本与代次，末页或释放时归还。预算不足以保留续页时可从文件事实重建。结构翻页仍解码声明。cfg、宏、清单缺口和无法证明的方法签名保守降级，类型别名与泛型替换仍可能少报。
 
-## 验证回执
+## 阶段二历史回执（内存版 64d3ee84）
 
-Windows x64，rustc/cargo 1.97.1，离线 debug。格式检查与上述 Clippy 通过。测试 94/94，其中旧入口 81 项，共享入口 13 项。旧 Core 7507a5b7 上新增未保存模块无法枚举，同一测试仅切换至 64d3ee84 后通过。没有额外草稿清单。
+Windows x64，rustc/cargo 1.97.1，离线 debug。格式检查与当时的 Clippy 通过。测试 94/94，其中旧入口 81 项，共享入口 13 项。旧 Core 7507a5b7 上新增未保存模块无法枚举，同一测试仅切换至 64d3ee84 后通过。没有额外草稿清单。
 
 - 并发两会话共用一个基础文件，H1 定义和 Hosted 多次翻页合计解析一次。两个同版本草稿加基础共三次。相同保存和关闭没有增加解析。失效后首次重新查询累计四次，另一 provider 仍复用同一 Arc。
 - 257 文件经 WorkspaceSymbol 分页仅解析根库和可达模块，删除模块后返回 Partial。跨文件 trait 两页解析两次，替换目标后累计三次。旧页拒绝，同名无关 trait 不会接管。参数同数量但 u8 与 u32 不匹配不产生精确 override。

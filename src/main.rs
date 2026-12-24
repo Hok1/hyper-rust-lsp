@@ -66,25 +66,27 @@ fn execute() -> Result<()> {
     };
     match args.first().map(String::as_str) {
         Some("--version") => println!("{}", env!("CARGO_PKG_VERSION")),
-        Some("index") => {
-            let p = load(Path::new(arg("--root")?), "cli")?;
-            let mut summary =
-                json!({"status":"ok","symbols":p.symbol_count(),"complete":p.is_complete()});
-            if !p.is_complete() {
-                summary["status"] = json!("partial");
-                summary["reason"] = json!("missing dependency or invalid source");
-            }
-            println!("{summary}")
-        }
-        Some("query") => {
-            let q: Value = serde_json::from_slice(&fs::read(arg("--request")?)?)?;
-            let p = load(
+        Some("index" | "query") => {
+            let request = if args[0] == "query" {
+                Some(serde_json::from_slice::<hyper_lsp_core::Request>(
+                    &fs::read(arg("--request")?)?,
+                )?)
+            } else {
+                None
+            };
+            let cache = if args.iter().any(|s| s == "--cache-dir") {
+                Some(Path::new(arg("--cache-dir")?))
+            } else {
+                None
+            };
+            let response = oneshot::run(
                 Path::new(arg("--root")?),
-                q["workspaceId"].as_str().ok_or("workspaceId")?,
+                request,
+                cache,
+                args.iter().any(|s| s == "--cache-stats"),
             )?;
-            let r = p.query(&q);
-            println!("{r}");
-            if !matches!(r["status"].as_str(), Some("ok" | "partial")) {
+            println!("{response}");
+            if !matches!(response["status"].as_str(), Some("ok" | "partial")) {
                 std::process::exit(1)
             }
         }
@@ -109,3 +111,5 @@ fn main() {
     }
 }
 mod stdio;
+
+mod oneshot;

@@ -1,8 +1,10 @@
-use hyper_lsp_core::{Cancellation, Document, Handle, MemoryHost, Status, hosted::*};
+use hyper_lsp_core::{
+    Budget, Cancellation, Change, Document, Handle, Status, hosted::*, shared::Runtime,
+};
 use std::sync::Arc;
 pub const ROOT: &str = "file:///sample/";
 const DOC: &str = "file:///sample/src/lib.rs";
-pub fn host() -> Arc<MemoryHost> {
+pub fn host() -> Runtime {
     let files = [
         (
             "file:///sample/Cargo.toml",
@@ -13,15 +15,18 @@ pub fn host() -> Arc<MemoryHost> {
             "trait Draw {fn draw(&self);} struct S; impl Draw for S {fn draw(&self){}}",
         ),
     ];
-    Arc::new(MemoryHost::new(
-        ROOT,
-        65536,
-        1,
-        files
+    let rt = Runtime::new("sample", ROOT, Arc::new(Budget::new(4 << 20))).unwrap();
+    rt.apply(
+        &files
             .into_iter()
-            .map(|(k, v)| (k.to_owned(), Arc::from(v)))
-            .collect(),
-    ))
+            .map(|(uri, text)| Change::Saved {
+                uri: uri.into(),
+                text: text.into(),
+            })
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    rt
 }
 pub fn run(h: &Handle, ext: Option<&dyn HostedProvider>) {
     let view = Hosted::new(h, "sample", &|| 1, std::hint::black_box(ext));

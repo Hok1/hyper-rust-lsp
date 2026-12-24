@@ -1,10 +1,12 @@
 mod shared;
 use hyper_lsp_core::LanguageProvider;
+use hyper_rust_lsp::core::SharedRust;
 fn main() {
-    let provider = hyper_rust_lsp::core::create_provider(shared::host(), shared::ROOT).unwrap();
-    let handle = provider
-        .attach("sample", serde_json::Value::Null, 32768)
-        .unwrap();
-    shared::run(&handle, Some(&provider));
-    provider.release(&handle, None, "done");
+    let rt = shared::host();
+    let rust = SharedRust::install(&rt, shared::ROOT, "sample", 2 << 20).unwrap();
+    let session = rt.session("sample").unwrap();
+    let (provider, h) = rust.bind(session, 32768).unwrap();
+    shared::run(&h, Some(&provider));
+    assert_eq!(rust.parses(), 1);
+    provider.release(&h, None, "done");
 }

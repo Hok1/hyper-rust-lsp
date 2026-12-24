@@ -1,10 +1,6 @@
 mod shared;
 fn main() {
-    shared::run(
-        &hyper_lsp_core::Handle {
-            workspace: "sample".into(),
-            host: shared::host(),
-        },
-        None,
-    );
+    let rt = shared::host();
+    let session = rt.session("sample").unwrap();
+    shared::run(&session.handle(), None);
 }

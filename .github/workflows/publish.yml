@@ -13,6 +13,8 @@ on:
 permissions:
   actions: read
   contents: write
+  attestations: write
+  id-token: write
 concurrency:
   group: rust-publish
   cancel-in-progress: false
@@ -50,8 +52,18 @@ jobs:
         with:
           python-version: '3.12'
       - run: python scripts/release.py "$GITHUB_SHA" "$TAG" "$RUN"
+      - run: (cd release-assets && sha256sum -c SHA256SUMS)
+      - name: Attest checked release files
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: release-assets/*
+      - name: Verify provenance before tagging
+        run: |
+          for asset in release-assets/*; do
+            gh attestation verify "$asset" -R "$GITHUB_REPOSITORY" --source-digest "$GITHUB_SHA" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/publish.yml"
+          done
       - name: Create new release
         run: |
-          (cd release-assets && sha256sum -c SHA256SUMS)
-          gh release create "$TAG" --target "$GITHUB_SHA" --title "hyper-rust-lsp $TAG" --notes-file notes.md release-assets/*
+          gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA"
+          gh release create "$TAG" --verify-tag --title "hyper-rust-lsp $TAG" --notes-file notes.md release-assets/*
           gh release view "$TAG" --json tagName,targetCommitish,assets --jq '{tagName,targetCommitish,assets:[.assets[]|{name,size,digest}]}' >> "$GITHUB_STEP_SUMMARY"

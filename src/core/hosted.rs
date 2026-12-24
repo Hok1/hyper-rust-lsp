@@ -135,7 +135,9 @@ impl HostedProvider for RustProvider {
         let mut model = Model::default();
         if let Some(shared) = &self.shared {
             model.append(
-                shared.load(&s.document.uri, c).map_err(facts::status)?,
+                shared
+                    .load(&s.document.uri, &snap.text, c)
+                    .map_err(facts::status)?,
                 &s.document,
             )?;
         } else {
@@ -155,6 +157,7 @@ impl HostedProvider for RustProvider {
 }
 #[derive(Default)]
 struct Model {
+    offsets: bool,
     graph: Option<links::Graph>,
     rows: Vec<Declaration>,
     ids: BTreeSet<String>,
@@ -232,8 +235,18 @@ impl<'a> File<'a> {
             end: self.pos(r.end),
         }
     }
-    fn slice(&self, node: &impl Spanned) -> String {
-        self.text[node.span().byte_range()].to_owned()
+    fn slice(&self, node: &impl Spanned) -> &'a str {
+        &self.text[node.span().byte_range()]
+    }
+    // Extracted presentation strings can contain comments or literal values.
+    // Persist only offsets into the exact source authorized again on each read.
+    fn capture(&self, part: &str) -> String {
+        if !self.model.offsets {
+            return part.to_owned();
+        }
+        let start = part.as_ptr() as usize - self.text.as_ptr() as usize;
+        debug_assert_eq!(self.text.get(start..start + part.len()), Some(part));
+        format!("{start}:{}", part.len())
     }
     fn signature(&self, vis: &syn::Visibility, sig: &Signature) -> &'a str {
         let r = sig.span().byte_range();
@@ -287,17 +300,19 @@ impl<'a> File<'a> {
             f.inputs
                 .iter()
                 .map(|a| match a {
-                    syn::FnArg::Receiver(r) if r.colon_token.is_none() => Some(self.slice(r)),
-                    syn::FnArg::Receiver(r) => Some(self.slice(r.ty.as_ref())),
+                    syn::FnArg::Receiver(r) if r.colon_token.is_none() => {
+                        Some(self.capture(self.slice(r)))
+                    }
+                    syn::FnArg::Receiver(r) => Some(self.capture(self.slice(r.ty.as_ref()))),
                     syn::FnArg::Typed(t) if matches!(*t.ty, syn::Type::Infer(_)) => None,
-                    syn::FnArg::Typed(t) => Some(self.slice(t.ty.as_ref())),
+                    syn::FnArg::Typed(t) => Some(self.capture(self.slice(t.ty.as_ref()))),
                 })
                 .collect()
         });
         let return_type = sig.and_then(|f| match &f.output {
             syn::ReturnType::Default => Some("()".into()),
             syn::ReturnType::Type(_, ty) if matches!(**ty, syn::Type::Infer(_)) => None,
-            syn::ReturnType::Type(_, ty) => Some(self.slice(ty.as_ref())),
+            syn::ReturnType::Type(_, ty) => Some(self.capture(self.slice(ty.as_ref()))),
         });
         if let Some(graph) = &mut self.model.graph {
             if let Some(sig) = sig {
@@ -312,7 +327,7 @@ impl<'a> File<'a> {
             kind: kind.into(),
             range: self.range(node.span()),
             selection: self.range(name.span()),
-            signature: Some(header.into()),
+            signature: Some(self.capture(header)),
             parameter_types,
             return_type,
         });
@@ -322,7 +337,7 @@ impl<'a> File<'a> {
         for field in fields {
             self.attrs(&field.attrs);
             if let Some(name) = &field.ident {
-                self.add(field, name, "field", Some(parent), &self.slice(field), None)?;
+                self.add(field, name, "field", Some(parent), self.slice(field), None)?;
             }
         }
         Ok(())
@@ -405,7 +420,7 @@ impl<'a> File<'a> {
                             &variant.ident,
                             "variant",
                             Some(&id),
-                            &self.slice(variant),
+                            self.slice(variant),
                             None,
                         )?;
                         self.fields(&variant.fields, &variant_id)?;

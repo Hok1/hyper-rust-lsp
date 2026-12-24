@@ -1,8 +1,8 @@
 # hyper-rust-lsp
 
-离线 Rust 导航原型，提供 Rust 库、CLI 和单根 stdio 服务。当前版本 0.1.0。遵循 [H1](docs/contract.md)，已链接 [锁定版本的 Core](docs/CORE_REVISION)。见 [发布和体积测量](docs/release.md)。
+离线 Rust 导航原型，提供 Rust 库、CLI 和单根 stdio 服务。当前版本 0.1.1。遵循 [H1](docs/contract.md)，已链接 [锁定版本的 Core](docs/CORE_REVISION)。见 [发布和体积测量](docs/release.md)。
 
-本地候选分支验证 [Core 共享文件事实](docs/shared-rust.md)。当前 SDK 尚未推送，先按该文档准备精确提交的离线源码，再给下列 Cargo 命令添加局部配置。已发布 v0.1.0 不受影响。
+Windows x64 的 index 和 query 共用 [Core 文件事实](docs/shared-rust.md)。默认内存运行。发布 CLI 和启用 sqlite 特性的源码构建可通过 --cache-dir 指定工程外的专用私有目录。--cache-stats 在 stderr 输出解析、磁盘命中与租约统计。
 
 ## 构建与验证
 
@@ -39,9 +39,9 @@ $q.document.uri = ([uri](Resolve-Path fixtures/pair/app/src/main.rs).Path).Absol
 
 ### 嵌入入口
 
-当前候选锁定 Core 64d3ee84。Q68–70 使用同一 RustProvider 的 [Hosted 结构和关系接口](docs/hosted-rust.md)，包括离线源码准备、预算与回退说明。
+当前锁定 Core v0.1.1 c858cb3d。Q68–70 使用同一 RustProvider 的 [Hosted 结构和关系接口](docs/hosted-rust.md)，包括离线源码准备、预算与回退说明。
 
-宿主已核实唯一目标配置时可用 `core::create_provider_with_targets`。未知、多目标或来源不可信时请使用默认入口。
+优先用 core::SharedRust::install 或 install_with_targets 注册到宿主 Runtime，随后用 bind 借用已授权的 Session。旧入口保持兼容。宿主已核实唯一目标配置时可用 `core::create_provider_with_targets`。未知、多目标或来源不可信时请使用默认入口。
 
 Core 宿主调用 `hyper_rust_lsp::core::create_provider(host, root)`，传入 `Arc<dyn HostServices>` 和以斜杠结尾的规范 file URI。见 [嵌入测试](tests/core.rs)。
 

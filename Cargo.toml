@@ -1,6 +1,6 @@
 [package]
 name="hyper-rust-lsp"
-version="0.1.0"
+version="0.1.1"
 edition="2024"
 license="MIT"
 publish=false
@@ -9,6 +9,7 @@ repository="https://github.com/Hok1/hyper-rust-lsp"
 [features]
 default = ["syn/default"]
 serial-init = []
+sqlite = ["hyper-lsp-core/sqlite"]
 
 [dependencies]
 syn={version="2",default-features=false,features=["full","visit","parsing","printing","proc-macro"]}
@@ -18,4 +19,4 @@ serde={version="1",features=["derive","rc"]}
 toml={version="0.9",default-features=false,features=["parse","serde","std"]}
 url="2"
 percent-encoding="2"
-hyper-lsp-core = { git = "https://github.com/Hok1/hyper-lsp-core", rev = "64d3ee84c6891f454077a622d8148971106ce01d", default-features = false }
+hyper-lsp-core = { git = "https://github.com/Hok1/hyper-lsp-core", rev = "c858cb3d92c7a27d12889955dde39d75f1a446bd", default-features = false }

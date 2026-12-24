@@ -36,7 +36,7 @@ def sha(data):
 
 def notices():
     metadata = json.loads(
-        output("cargo", "metadata", "--format-version=1", "--locked", "--offline")
+        output("cargo", "metadata", "--features", "sqlite", "--format-version=1", "--locked", "--offline")
     )
     result = []
     for p in sorted(metadata["packages"], key=lambda p: (p["name"], p["version"])):
@@ -90,6 +90,16 @@ def smoke(exe, version):
             result["items"][0]["name"] == "Render"
             and result["items"][0]["confidence"] == "exact"
         )
+        cache = Path(tmp) / "private"
+        cache.mkdir()
+        for hits, parses in [(0, 2), (2, 0)]:
+            check = subprocess.run(
+                [exe, "index", "--root", root / "api", "--cache-dir", cache, "--cache-stats"],
+                capture_output=True, check=True, timeout=60,
+            )
+            stats = json.loads(check.stderr)
+            assert json.loads(check.stdout)["complete"]
+            assert (stats["hits"], stats["parses"]) == (hits, parses)
     frames = []
     for i, (method, params) in enumerate(
         [
@@ -134,6 +144,7 @@ def main():
         "commit": commit,
         "target": target,
         "compiler": output("rustc", "--version"),
+        "sqlite": True,
         "core": Path("docs/CORE_REVISION").read_text().strip(),
     }
     assert info["core"] in Path("Cargo.lock").read_text()
@@ -168,6 +179,7 @@ def main():
                 "--release",
                 "--locked",
                 "--offline",
+                "--features", "sqlite",
                 "--bin",
                 NAME,
                 "--example",

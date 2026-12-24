@@ -1,0 +1,249 @@
+#![cfg(all(windows, feature = "sqlite"))]
+
+use hyper_lsp_core::{hosted::*, shared::Runtime, *};
+use hyper_rust_lsp::core::{SharedRust, TrustedLibraryTarget};
+use std::{fs, path::PathBuf, process::Command, sync::Arc, time::Instant};
+
+const ROOT: &str = "file:///pair/api/";
+const LIB: &str = "file:///pair/api/src/lib.rs";
+const MODEL: &str = "file:///pair/api/src/model.rs";
+const BASE: &str = include_str!("../fixtures/pair/api/src/model.rs");
+struct Scratch(PathBuf);
+impl Scratch {
+    fn new(label: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("rust-facts-{label}-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+    fn open(&self, budget: &Arc<Budget>) -> Runtime {
+        Runtime::open_cached("w", ROOT, budget.clone(), &self.0, 4_000_000).unwrap()
+    }
+}
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+fn saved(uri: &str, text: &str) -> Change {
+    Change::Saved {
+        uri: uri.into(),
+        text: text.into(),
+    }
+}
+fn sources(rt: &Runtime, model: &str) {
+    rt.apply(&[
+        saved(
+            "file:///pair/api/Cargo.toml",
+            include_str!("../fixtures/pair/api/Cargo.toml"),
+        ),
+        saved(LIB, include_str!("../fixtures/pair/api/src/lib.rs")),
+        saved(MODEL, model),
+    ])
+    .unwrap();
+}
+fn check(rust: &SharedRust, id: &str, line: u32) {
+    let (p, h) = rust.connect(id, 65536).unwrap();
+    let req=serde_json::from_value(serde_json::json!({"contract":"H1","workspaceId":"w","requestId":"pair","sessionId":id,"revision":h.revision(),"operation":"definition","document":{"uri":LIB,"version":1},"position":{"line":1,"character":17}})).unwrap();
+    let c = Cancellation::default();
+    let hit = collect(&p, &h, &req, &c);
+    let direct = hit.direct(&req).unwrap();
+    assert_eq!(direct.uri, MODEL);
+    assert_eq!(
+        direct.range.start,
+        Position {
+            line,
+            character: 10
+        }
+    );
+    let generation = || h.revision();
+    let v = Hosted::new(&h, id, &generation, Some(&p));
+    let page = v.structure(
+        &v.query(
+            "s",
+            Document {
+                uri: MODEL.into(),
+                version: 1,
+            },
+            None,
+            10,
+        ),
+        &c,
+    );
+    assert_eq!(page.items[0].selection, direct.range);
+    assert_eq!(page.items[1].signature.as_deref(), Some("fn draw(&self)"));
+    p.release(&h, None, "done");
+}
+
+#[test]
+fn pair_restart_incremental_and_invalidation() {
+    let dir = Scratch::new("pair");
+    let budget = Arc::new(Budget::new(8 << 20));
+    let changed = format!("\n{BASE}");
+    for (step, text, line, expected, hits) in [
+        (0, BASE, 0, 2, 0),
+        (1, BASE, 0, 0, 2),
+        (2, &changed[..], 1, 1, 1),
+        (3, &changed[..], 1, 1, 1),
+        (4, &changed[..], 1, 2, 0),
+    ] {
+        let start = Instant::now();
+        let rt = dir.open(&budget);
+        let targets = if step == 4 {
+            vec![TrustedLibraryTarget {
+                source: "host".into(),
+                package: "pair-api".into(),
+                library: "pair_api".into(),
+                triple: "x86_64-pc-windows-msvc".into(),
+                target_os: "windows".into(),
+                windows: true,
+                test: false,
+                features: Some(Default::default()),
+            }]
+        } else {
+            vec![]
+        };
+        let rust =
+            SharedRust::install_with_targets(&rt, ROOT, "pair_api", 2 << 20, &targets).unwrap();
+        let anchor = rt.session("host").unwrap();
+        assert!(matches!(
+            anchor.view(rust.analysis(), MODEL),
+            Err(Error::Missing)
+        ));
+        sources(&rt, text);
+        let ready = Instant::now();
+        check(&rust, "a", line);
+        let first = ready.elapsed();
+        let warm = Instant::now();
+        check(&rust, "b", line);
+        let second = warm.elapsed();
+        let stats = rt.cache_stats().unwrap();
+        eprintln!(
+            "step {step} total {:?} first {first:?} second {second:?} parses {} leases {} peak {} stats {stats:?}",
+            start.elapsed(),
+            rust.parses(),
+            budget.in_use(),
+            budget.peak()
+        );
+        assert_eq!(
+            (rust.parses(), stats.hits, stats.writes),
+            (expected, hits, expected as u64)
+        );
+        if step == 2 {
+            rt.invalidate(rust.analysis(), &[LIB]).unwrap();
+        }
+        drop((anchor, rust, rt));
+        assert_eq!(budget.in_use(), 0);
+    }
+    assert!(matches!(
+        Runtime::open_cached("other", ROOT, budget, &dir.0, 4_000_000),
+        Err(Error::Denied)
+    ));
+}
+
+#[test]
+fn only_authorized_base_facts_survive() {
+    let dir = Scratch::new("draft");
+    let budget = Arc::new(Budget::new(8 << 20));
+    let marker = "private-comment-marker";
+    let base = format!(
+        "pub fn run(/*{marker}*/ a: &str) {{let x=\"private-body\";}}\n#[cfg(feature=\"private-cfg\")] fn guarded(){{}}"
+    );
+    for step in 0..2 {
+        let rt = dir.open(&budget);
+        let rust = SharedRust::install(&rt, ROOT, "pair_api", 2 << 20).unwrap();
+        sources(&rt, &base);
+        let (p, h) = rust.connect("a", 65536).unwrap();
+        let generation = || h.revision();
+        let v = Hosted::new(&h, "a", &generation, Some(&p));
+        let query = |version| {
+            v.query(
+                "s",
+                Document {
+                    uri: MODEL.into(),
+                    version,
+                },
+                None,
+                10,
+            )
+        };
+        let stop = Cancellation::default();
+        stop.cancel();
+        assert_eq!(v.structure(&query(1), &stop).status, Status::Cancelled);
+        assert_eq!(rust.parses(), 0);
+        let c = Cancellation::default();
+        let rows = v.structure(&query(1), &c);
+        assert!(rows.items[0].signature.as_ref().unwrap().contains(marker));
+        assert_eq!(rust.parses(), 1 - step);
+        if step == 0 {
+            let old = query(1);
+            rt.apply(&[Change::Edit {
+                session: "a".into(),
+                document: Document {
+                    uri: MODEL.into(),
+                    version: 2,
+                },
+                text: "fn PrivateDraftOnly(){}".into(),
+            }])
+            .unwrap();
+            assert_eq!(v.structure(&old, &c).status, Status::Stale);
+            assert_eq!(v.structure(&query(2), &c).items[0].name, "PrivateDraftOnly");
+            assert_eq!(rt.cache_stats().unwrap().writes, 1);
+        } else {
+            assert_eq!(rt.cache_stats().unwrap().hits, 1);
+            rt.try_revoke().unwrap();
+            assert!(v.structure(&query(1), &c).items.is_empty());
+        }
+        p.release(&h, None, "done");
+        drop((p, h, rust, rt));
+        assert_eq!(budget.in_use(), 0);
+        for entry in fs::read_dir(&dir.0).unwrap() {
+            let file = entry.unwrap().path();
+            if file.is_file() {
+                let bytes = fs::read(file).unwrap();
+                for needle in [marker, "private-body", "private-cfg", "PrivateDraftOnly"] {
+                    assert!(
+                        !bytes.windows(needle.len()).any(|v| v == needle.as_bytes()),
+                        "found {needle}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cli_query_reopens_cache_and_rejects_project_directory() {
+    let tmp = Scratch::new("cli");
+    let cache = tmp.0.join("db");
+    fs::create_dir(&cache).unwrap();
+    let root = fs::canonicalize("fixtures/pair/api").unwrap();
+    let uri = url::Url::from_directory_path(&root)
+        .unwrap()
+        .join("src/lib.rs")
+        .unwrap();
+    let request = tmp.0.join("q.json");
+    fs::write(&request,serde_json::json!({"contract":"H1","workspaceId":"w","sessionId":"s","requestId":"r","revision":1,"operation":"definition","document":{"uri":uri.as_str(),"version":1},"position":{"line":1,"character":17}}).to_string()).unwrap();
+    let run = |dir: &std::path::Path| {
+        Command::new(env!("CARGO_BIN_EXE_hyper-rust-lsp"))
+            .args(["query", "--root"])
+            .arg(&root)
+            .arg("--request")
+            .arg(&request)
+            .arg("--cache-dir")
+            .arg(dir)
+            .args(["--cache-stats", "--json"])
+            .output()
+            .unwrap()
+    };
+    for (hits, parses) in [(0, 2), (2, 0)] {
+        let result = run(&cache);
+        assert!(result.status.success(), "{result:?}");
+        let page: Page = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(page.items[0].name, "Render");
+        assert_eq!(page.revision, 1);
+        let stats: serde_json::Value = serde_json::from_slice(&result.stderr).unwrap();
+        assert_eq!(stats["hits"], hits);
+        assert_eq!(stats["parses"], parses);
+    }
+    assert!(!run(&root).status.success());
+}

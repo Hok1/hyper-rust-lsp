@@ -36,6 +36,33 @@ pub(super) fn status(e: Error) -> Status {
     }
 }
 impl Packet {
+    pub(in crate::core) fn restore(mut self, text: &str) -> CoreResult<Self> {
+        fn expand(raw: &mut String, text: &str) -> CoreResult<()> {
+            if raw == "()" {
+                return Ok(());
+            }
+            let (start, len) = raw.split_once(':').ok_or(Error::Invalid)?;
+            let start = start.parse::<usize>().map_err(|_| Error::Invalid)?;
+            let len = len.parse::<usize>().map_err(|_| Error::Invalid)?;
+            *raw = text
+                .get(start..start.checked_add(len).ok_or(Error::Invalid)?)
+                .ok_or(Error::Invalid)?
+                .to_owned();
+            Ok(())
+        }
+        for Row(d) in &mut self.rows {
+            for part in d
+                .signature
+                .iter_mut()
+                .chain(d.return_type.iter_mut())
+                .chain(d.parameter_types.iter_mut().flatten().flatten())
+            {
+                expand(part, text)?;
+            }
+        }
+        Ok(self)
+    }
+
     pub(super) fn len(&self) -> usize {
         self.rows.len()
     }
@@ -71,6 +98,7 @@ pub(in crate::core) fn extract(
         }
         let ast = syn::parse_file(text).ok();
         let mut model = Model {
+            offsets: true,
             graph: Some(links::Graph::default()),
             ..Default::default()
         };

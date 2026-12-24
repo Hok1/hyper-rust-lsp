@@ -48,7 +48,7 @@ impl SharedRust {
         let workspace = rt.scope().to_owned();
         let spec = Analysis {
             provider: "rust".into(),
-            version: 2,
+            version: 3,
             config: serde_json::json!([workspace, root, library, target]).to_string(),
         };
         let parses = Arc::new(AtomicUsize::new(0));
@@ -123,9 +123,10 @@ impl SharedRust {
     }
 }
 impl Connection {
-    pub(super) fn load(&self, uri: &str, c: &Cancellation) -> Result<Packet> {
+    pub(super) fn load(&self, uri: &str, text: &str, c: &Cancellation) -> Result<Packet> {
         self.read::<Option<Packet>>(uri, c, |_, hosted| hosted)?
-            .ok_or(Error::BudgetExceeded)
+            .ok_or(Error::BudgetExceeded)?
+            .restore(text)
     }
     fn read<T: serde::de::DeserializeOwned>(
         &self,

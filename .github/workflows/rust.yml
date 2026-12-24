@@ -26,7 +26,8 @@ jobs:
       - run: cargo clippy --all-targets --all-features --offline --locked -- -D warnings
       - run: cargo test --offline --locked --workspace
       - run: cargo test --offline --locked --workspace --no-default-features
-      - run: cargo tree --offline --locked -i hyper-lsp-core
+      - run: cargo test --offline --locked --features sqlite --test persisted --test shared -- --test-threads=1 --nocapture
+      - run: cargo tree --offline --locked --features sqlite -i hyper-lsp-core
       - run: python scripts/measure.py x86_64-pc-windows-msvc
       - uses: actions/upload-artifact@v4
         with:

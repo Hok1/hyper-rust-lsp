@@ -59,7 +59,7 @@ for target in ["x86_64-pc-windows-msvc"]:
     assert record["core"] == Path("docs/CORE_REVISION").read_text().strip()
     w = record["winner"]
     assert w == min(record["profiles"], key=lambda r: r["archive_bytes"])
-    assert w["commit"] == sha and w["target"] == target
+    assert w["commit"] == sha and w["target"] == target and w["sqlite"] is True
     data = (reports / name).read_bytes()
     assert (
         len(data) == w["archive_bytes"]
@@ -84,7 +84,7 @@ for target in ["x86_64-pc-windows-msvc"]:
 notes.extend(
     [
         "",
-        "Windows x64 CLI and stdio server. Extract with `tar -xf` and run `hyper-rust-lsp --version`.",
+        "Windows x64 CLI and stdio server. Memory by default. Optional Core SQLite for index/query with an explicitly authorized private --cache-dir. Extract with `tar -xf` and run `hyper-rust-lsp --version`.",
         "Each JSON records all tested profiles and the Core revision. The archive target is <1,000,000 bytes. Linked delta compares two minimal hosts, not a Desktop measurement. Source archives are separate.",
         "",
         f"Rust source with pinned Core dependency: {source} ({(out / source).stat().st_size} B).",

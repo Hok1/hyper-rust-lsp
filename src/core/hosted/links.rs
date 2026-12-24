@@ -268,9 +268,9 @@ pub(super) fn relations(
     let mut packets = BTreeMap::new();
     let files = if let Some(shared) = &p.shared {
         let mut remaining = MAX_ROWS;
-        crate::bounded::walk(32, cap, read, |path, _, _| {
+        crate::bounded::walk(32, cap, read, |path, _, text| {
             let uri = root.join(path).map_err(|_| Error::Invalid)?.to_string();
-            let mut packet = shared.load(&uri, c)?;
+            let mut packet = shared.load(&uri, text, c)?;
             let children = packet.children.take().ok_or(Error::Unavailable)?;
             remaining = remaining
                 .checked_sub(packet.len())
