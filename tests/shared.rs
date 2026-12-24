@@ -567,3 +567,133 @@ fn oversized_hosted_signature_does_not_drop_h1_navigation() {
     );
     assert_eq!(rust.parses(), 1);
 }
+
+fn definition(
+    p: &RustProvider,
+    h: &Handle,
+    uri: &str,
+    line: u32,
+    character: u32,
+) -> (Request, Page) {
+    let r=serde_json::from_value(serde_json::json!({
+     "contract":"H1","workspaceId":"W","requestId":"lookup","sessionId":"a","revision":h.revision(),
+     "operation":"definition","document":{"uri":uri,"version":1},"position":{"line":line,"character":character}
+    })).unwrap();
+    let page = collect(p, h, &r, &Cancellation::default());
+    (r, page)
+}
+
+#[test]
+fn workspace_alias_and_binary_share_reachable_files() {
+    let (rt, rust, _) = setup();
+    let main = "file:///demo/app/src/main.rs";
+    rt.apply(&[
+        saved(
+            "file:///demo/Cargo.toml",
+            include_str!("../fixtures/pair/Cargo.toml"),
+        ),
+        saved(
+            "file:///demo/api/Cargo.toml",
+            include_str!("../fixtures/pair/api/Cargo.toml"),
+        ),
+        saved(
+            "file:///demo/api/src/lib.rs",
+            include_str!("../fixtures/pair/api/src/lib.rs"),
+        ),
+        saved(
+            "file:///demo/api/src/model.rs",
+            include_str!("../fixtures/pair/api/src/model.rs"),
+        ),
+        saved(
+            "file:///demo/app/Cargo.toml",
+            include_str!("../fixtures/pair/app/Cargo.toml"),
+        ),
+        saved(main, include_str!("../fixtures/pair/app/src/main.rs")),
+    ])
+    .unwrap();
+    let (p, h) = rust.connect("a", 65536).unwrap();
+    for _ in 0..2 {
+        let (r, page) = definition(&p, &h, main, 2, 14);
+        let hit = page.direct(&r).unwrap();
+        assert_eq!(hit.uri, "file:///demo/api/src/model.rs");
+        assert_eq!(
+            hit.range.start,
+            Position {
+                line: 0,
+                character: 10
+            }
+        );
+        let (r, candidates) = definition(&p, &h, main, 8, 12);
+        assert_eq!(candidates.status, Status::Partial);
+        assert!(candidates.direct(&r).is_none());
+        assert_eq!(candidates.items.len(), 2);
+    }
+    assert_eq!(rust.parses(), 3);
+}
+
+#[test]
+fn explicit_paths_rebind_super_without_reparsing_or_guessing() {
+    let (rt, rust, _) = setup();
+    let file = "file:///demo/custom/part.rs";
+    rt.apply(&[
+        saved(
+            "file:///demo/Cargo.toml",
+            "[package]\nname='demo'\n[lib]\npath='custom/root.rs'",
+        ),
+        saved(
+            "file:///demo/custom/root.rs",
+            "fn go(){}\n#[path=\"part.rs\"] mod renamed;\nfn f(){renamed::run();}",
+        ),
+        saved(file, "pub fn run(){super::go();}"),
+        saved("file:///demo/custom/renamed.rs", "pub fn run(){}"),
+    ])
+    .unwrap();
+    let (p, h) = rust.connect("a", 65536).unwrap();
+    let (r, page) = definition(&p, &h, "file:///demo/custom/root.rs", 2, 17);
+    assert_eq!(page.direct(&r).unwrap().uri, file);
+    let (r, page) = definition(&p, &h, file, 0, 21);
+    assert_eq!(
+        page.direct(&r).unwrap().range.start,
+        Position {
+            line: 0,
+            character: 3
+        }
+    );
+    rt.apply(&[Change::Deleted { uri: file.into() }]).unwrap();
+    let (r, page) = definition(&p, &h, "file:///demo/custom/root.rs", 2, 17);
+    assert_eq!(page.status, Status::Partial);
+    assert!(page.direct(&r).is_none());
+    assert_eq!(rust.parses(), 2);
+}
+
+#[test]
+fn tauri_proof_requires_current_manifest() {
+    let (rt, rust, _) = setup();
+    let text = "use tauri::Manager;\nstruct Store; impl Store {pub fn reset(&self){}}\nfn run(){tauri::Builder::default().on_page_load(|view,event|{view.state::<Store>().reset();});}";
+    rt.apply(&[saved(LIB, text)]).unwrap();
+    let (p, h) = rust.connect("a", 65536).unwrap();
+    for (dependency, proven) in [
+        ("tauri='2'", true),
+        ("tauri='1'", false),
+        ("tauri='2'", true),
+    ] {
+        rt.apply(&[saved(
+            "file:///demo/Cargo.toml",
+            &format!("[package]\nname='demo'\n[dependencies]\n{dependency}"),
+        )])
+        .unwrap();
+        let (r, page) = definition(
+            &p,
+            &h,
+            LIB,
+            2,
+            text.lines().last().unwrap().find("reset").unwrap() as u32,
+        );
+        assert_eq!(page.items[0].range.start.line, 1);
+        assert_eq!(page.items[0].confidence == Confidence::Exact, proven);
+        if !proven {
+            assert!(page.direct(&r).is_none());
+        }
+    }
+    assert_eq!(rust.parses(), 1);
+}
