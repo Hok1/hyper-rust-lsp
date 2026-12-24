@@ -1,4 +1,4 @@
-"""Verify the four native CI artifacts without executing downloaded code."""
+"""Verify the Windows x64 CI artifacts without executing downloaded code."""
 
 import hashlib
 import json
@@ -23,6 +23,7 @@ source = f"hyper-rust-lsp-{tag}-source.tar.gz"
 subprocess.run(
     [
         "git",
+        "-c", "core.autocrlf=false",
         "archive",
         "--format=tar.gz",
         f"--prefix=hyper-rust-lsp-{version}/",
@@ -35,7 +36,7 @@ with tarfile.open(out / source) as archive:
     for path in [Path("Cargo.toml"), Path("Cargo.lock"), *Path("src").rglob("*.rs")]:
         assert (
             archive.extractfile(f"hyper-rust-lsp-{version}/{path.as_posix()}").read()
-            == path.read_bytes()
+            == subprocess.check_output(["git", "show", f"{sha}:{path.as_posix()}"])
         )
 platforms = {source: "source"}
 notes = [
@@ -44,12 +45,7 @@ notes = [
     "Platform | Profile | Archive B | CLI B | Core host B | Rust host B | Linked delta B",
     "---|---|---:|---:|---:|---:|---:",
 ]
-for target in [
-    "x86_64-unknown-linux-gnu",
-    "x86_64-pc-windows-msvc",
-    "aarch64-apple-darwin",
-    "x86_64-apple-darwin",
-]:
+for target in ["x86_64-pc-windows-msvc"]:
     name = f"hyper-rust-lsp-{tag}-{target}.tar.xz"
     platforms[name] = target
     platforms[target + ".json"] = target
@@ -88,7 +84,7 @@ for target in [
 notes.extend(
     [
         "",
-        "Native CLI and stdio server. Extract with `tar -xf` and run `hyper-rust-lsp --version`.",
+        "Windows x64 CLI and stdio server. Extract with `tar -xf` and run `hyper-rust-lsp --version`.",
         "Each JSON records all tested profiles and the Core revision. The archive target is <1,000,000 bytes. Linked delta compares two minimal hosts, not a Desktop measurement. Source archives are separate.",
         "",
         f"Rust source with pinned Core dependency: {source} ({(out / source).stat().st_size} B).",
@@ -111,6 +107,7 @@ manifest = {
     "tag": tag,
     "commit": sha,
     "sdk_pin": core,
+    "targets": ["x86_64-pc-windows-msvc"],
     "ci_run": sys.argv[3],
     "assets": assets,
 }
@@ -123,5 +120,6 @@ manifest = {
         for f in sorted(out.iterdir())
     ),
     encoding="utf8",
+    newline="\n",
 )
 Path("notes.md").write_text("\n".join(notes) + "\n", encoding="utf8")

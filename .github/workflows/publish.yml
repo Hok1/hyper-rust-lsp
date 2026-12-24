@@ -19,7 +19,10 @@ concurrency:
 jobs:
   publish:
     if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: bash
     env:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ inputs.tag }}
@@ -40,11 +43,15 @@ jobs:
         with:
           github-token: ${{ github.token }}
           run-id: ${{ inputs.run_id }}
-          pattern: native-*
+          name: native-x86_64-pc-windows-msvc
           merge-multiple: true
           path: reports
-      - run: python3 scripts/release.py "$GITHUB_SHA" "$TAG" "$RUN"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python scripts/release.py "$GITHUB_SHA" "$TAG" "$RUN"
       - name: Create new release
         run: |
+          (cd release-assets && sha256sum -c SHA256SUMS)
           gh release create "$TAG" --target "$GITHUB_SHA" --title "hyper-rust-lsp $TAG" --notes-file notes.md release-assets/*
           gh release view "$TAG" --json tagName,targetCommitish,assets --jq '{tagName,targetCommitish,assets:[.assets[]|{name,size,digest}]}' >> "$GITHUB_STEP_SUMMARY"
