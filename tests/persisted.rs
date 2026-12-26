@@ -314,3 +314,96 @@ fn cli_query_reopens_cache_and_rejects_project_directory() {
     }
     assert!(!run(&root).status.success());
 }
+
+#[test]
+fn elastic_dense_file_survives_restart_edit_and_full_structure_paging() {
+    let scratch = Scratch::new("elastic");
+    let mut source = String::new();
+    for i in 0..5000 {
+        source.push_str(&format!("pub fn item_{i}(){{}}\n"));
+    }
+    for pass in 0..3 {
+        if pass == 1 {
+            // An actual global shortage must not materialize or reparse the cached payload.
+            let budget = Arc::new(Budget::new(2_000_000));
+            let rt =
+                Runtime::open_cached("w", ROOT, budget.clone(), &scratch.0, 16_000_000).unwrap();
+            let rust = SharedRust::install(&rt, ROOT, "api", 2_000_000).unwrap();
+            rt.apply(&[saved(LIB, &source)]).unwrap();
+            let session = rt.session("limited").unwrap();
+            let view = session.view(rust.analysis(), LIB).unwrap();
+            assert!(matches!(
+                session.facts(&view, &Cancellation::default()),
+                Err(Error::BudgetExceeded)
+            ));
+            assert_eq!(rust.parses(), 0);
+            assert!(budget.peak() <= 2_000_000);
+        }
+        if pass == 2 {
+            source = source.replace("item_4999", "last_4999");
+        }
+        let budget = Arc::new(Budget::new(100_000_000));
+        let rt = Runtime::open_cached("w", ROOT, budget.clone(), &scratch.0, 16_000_000).unwrap();
+        let rust = SharedRust::install(&rt, ROOT, "api", 2_000_000).unwrap();
+        rt.apply(&[
+            saved("file:///pair/api/Cargo.toml", "[package]\nname='api'"),
+            saved(LIB, &source),
+        ])
+        .unwrap();
+        let session = rt.session("a").unwrap();
+        let (p, h) = rust.bind(session.clone(), 4_000_000).unwrap();
+        let c = Cancellation::default();
+        let ticket = session.view(rust.analysis(), LIB).unwrap();
+        let start = Instant::now();
+        let facts = session.facts(&ticket, &c).unwrap();
+        eprintln!(
+            "pass={pass} time={:?} payload={} peak={} retained={}",
+            start.elapsed(),
+            facts.as_slice().len(),
+            budget.peak(),
+            budget.in_use()
+        );
+        assert!(facts.as_slice().len() > 2_000_000);
+        assert_eq!(rust.parses(), usize::from(pass != 1));
+        assert_eq!(rt.cache_stats().unwrap().hits, u64::from(pass == 1));
+        assert_eq!(rt.cache_stats().unwrap().writes, u64::from(pass != 1));
+        let v = Hosted::new(&h, "a", &|| 1, Some(&p));
+        let mut q = v.query(
+            "s",
+            Document {
+                uri: LIB.into(),
+                version: 1,
+            },
+            None,
+            200,
+        );
+        let mut count = 0;
+        loop {
+            let page = v.structure(&q, &c);
+            assert_eq!(page.status, Status::Ok);
+            for row in &page.items {
+                assert_eq!(row.selection.start.line, count);
+                assert_eq!(
+                    row.name,
+                    if pass == 2 && count == 4999 {
+                        "last_4999".to_owned()
+                    } else {
+                        format!("item_{count}")
+                    }
+                );
+                count += 1;
+            }
+            let Some(next) = page.next_query("next") else {
+                break;
+            };
+            q = next;
+        }
+        assert_eq!(count, 5000);
+        c.cancel();
+        assert!(matches!(session.facts(&ticket, &c), Err(Error::Cancelled)));
+        if pass == 2 {
+            rt.revoke();
+            assert!(session.facts(&ticket, &Cancellation::default()).is_err());
+        }
+    }
+}
