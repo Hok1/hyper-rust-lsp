@@ -40,6 +40,9 @@ impl EditorProvider for RustProvider {
         if !self.owns(h) || q.workspace_id != h.workspace || q.revision != h.revision() {
             return Err(Status::Stale);
         }
+        if let Action::Diagnostics(scope @ (Scope::Project | Scope::Affected(_))) = &q.action {
+            return self.diagnostics(h, q, c, scope);
+        }
         let doc = q.document.as_ref().ok_or(Status::Unsupported)?;
         let snap = h.read(&q.session_id, &doc.uri).map_err(|_| Status::Stale)?;
         if doc.version != snap.version || snap.revision != q.revision {
@@ -69,72 +72,13 @@ impl EditorProvider for RustProvider {
             q.action,
             Action::Diagnostics(Scope::File) | Action::CodeActions { .. }
         ) {
-            let packet = self
+            let syntax = self
                 .shared
                 .as_ref()
                 .ok_or(Status::Unsupported)?
-                .load(&q.session_id, &doc.uri, &snap.text, c)
+                .syntax(&q.session_id, &doc.uri, c)
                 .map_err(super::hosted::facts::status)?;
-            let mut batch = Batch::default();
-            if matches!(q.action, Action::Diagnostics(_)) {
-                batch.partial_reason =
-                    Some("Rust syntax only; type and dependency checks unavailable".into());
-            }
-            if let Some((start, end, repair)) = packet.syntax {
-                let at = |i| position(&snap.text, i).map_err(|_| Status::Error);
-                let range = Range {
-                    start: at(start)?,
-                    end: at(end)?,
-                };
-                let id = format!(
-                    "rust.syntax:{}:{}:{}:{}",
-                    q.revision, doc.uri, doc.version, start
-                );
-                let fix = format!("{id}:semicolon");
-                if let Action::CodeActions {
-                    diagnostic_id,
-                    range: selected,
-                } = &q.action
-                {
-                    if diagnostic_id == &id
-                        && *selected == range
-                        && let Some(i) = repair
-                    {
-                        let pos = at(i)?;
-                        batch.items.push(Entry::CodeAction {
-                            id: fix,
-                            title: "Insert missing semicolon".into(),
-                            edits: vec![Edit {
-                                range: Range {
-                                    start: pos,
-                                    end: pos,
-                                },
-                                expected: String::new(),
-                                insert: ";".into(),
-                            }],
-                        });
-                    }
-                } else {
-                    batch.items.push(Entry::Diagnostic {
-                        id,
-                        location: Location {
-                            document: doc.clone(),
-                            range,
-                        },
-                        severity: Severity::Error,
-                        rule: "rust.syntax".into(),
-                        message: if repair.is_some() {
-                            "Missing semicolon before let"
-                        } else {
-                            "Rust syntax could not be parsed"
-                        }
-                        .into(),
-                        related: vec![],
-                        fix_ids: repair.map(|_| fix).into_iter().collect(),
-                    });
-                }
-            }
-            return Ok(batch);
+            return syntax_batch(q, doc, &snap.text, syntax);
         }
         let (pos, parameter) = match q.action {
             Action::Completion { position, .. } | Action::Hover(position) => (position, None),
@@ -432,4 +376,153 @@ fn format_assignments(
         }],
         ..Default::default()
     })
+}
+
+fn syntax_batch(
+    q: &Query,
+    doc: &Document,
+    text: &str,
+    syntax: Option<(usize, usize, Option<usize>)>,
+) -> Outcome<Batch> {
+    let mut batch = Batch::default();
+    if matches!(q.action, Action::Diagnostics(_)) {
+        batch.partial_reason =
+            Some("Rust syntax only; type and dependency checks unavailable".into());
+    }
+    if let Some((start, end, repair)) = syntax {
+        let at = |i| position(text, i).map_err(|_| Status::Error);
+        let range = Range {
+            start: at(start)?,
+            end: at(end)?,
+        };
+        let id = format!(
+            "rust.syntax:{}:{}:{}:{}",
+            q.revision, doc.uri, doc.version, start
+        );
+        let fix = format!("{id}:semicolon");
+        if let Action::CodeActions {
+            diagnostic_id,
+            range: selected,
+        } = &q.action
+        {
+            if diagnostic_id == &id
+                && *selected == range
+                && let Some(i) = repair
+            {
+                let pos = at(i)?;
+                batch.items.push(Entry::CodeAction {
+                    id: fix,
+                    title: "Insert missing semicolon".into(),
+                    edits: vec![Edit {
+                        range: Range {
+                            start: pos,
+                            end: pos,
+                        },
+                        expected: String::new(),
+                        insert: ";".into(),
+                    }],
+                });
+            }
+        } else {
+            batch.items.push(Entry::Diagnostic {
+                id,
+                location: Location {
+                    document: doc.clone(),
+                    range,
+                },
+                severity: Severity::Error,
+                rule: "rust.syntax".into(),
+                message: if repair.is_some() {
+                    "Missing semicolon before let"
+                } else {
+                    "Rust syntax could not be parsed"
+                }
+                .into(),
+                related: vec![],
+                fix_ids: repair.map(|_| fix).into_iter().collect(),
+            });
+        }
+    }
+
+    Ok(batch)
+}
+
+impl RustProvider {
+    fn diagnostics(
+        &self,
+        h: &Handle,
+        q: &Query,
+        c: &Cancellation,
+        scope: &Scope,
+    ) -> Outcome<Batch> {
+        use super::hosted::facts::status;
+        use hyper_lsp_core::Error;
+        let shared = self.shared.as_ref().ok_or(Status::Unsupported)?;
+        let skip = q
+            .cursor
+            .as_deref()
+            .unwrap_or("0")
+            .parse::<usize>()
+            .map_err(|_| Status::Stale)?;
+        let mut seen = 0;
+        let mut out = Batch {
+            partial_reason: Some("Rust syntax only; type and dependency checks unavailable".into()),
+            ..Default::default()
+        };
+        // The editor pins the revision and affected order. Finish manifest
+        // traversal even after filling the page so a late denial drops the page.
+        let mut visit = |uri: &str, version: Option<i64>| {
+            if c.cancelled() {
+                return Err(Error::Cancelled);
+            }
+            if !uri.ends_with(".rs") {
+                return Ok(());
+            }
+            if !uri.starts_with(&self.root) {
+                return Err(Error::Denied);
+            }
+            if seen < skip {
+                seen += 1;
+                return Ok(());
+            }
+            if out.items.len() == q.limit {
+                out.next_cursor.get_or_insert_with(|| seen.to_string());
+                return Ok(());
+            }
+            seen += 1;
+            let snap = h.read(&q.session_id, uri)?;
+            if snap.revision != q.revision || version.is_some_and(|v| v != snap.version) {
+                return Err(Error::Stale);
+            }
+            let syntax = shared.syntax(&q.session_id, uri, c)?;
+            let doc = Document {
+                uri: uri.into(),
+                version: snap.version,
+            };
+            out.items.extend(
+                syntax_batch(q, &doc, &snap.text, syntax)
+                    .map_err(|_| Error::Invalid)?
+                    .items,
+            );
+            Ok(())
+        };
+        match scope {
+            Scope::Affected(docs) => {
+                for d in docs {
+                    visit(&d.uri, Some(d.version)).map_err(status)?;
+                }
+            }
+            Scope::Project if h.has_manifest() => h
+                .visit_files(&q.session_id, q.revision, c, &mut |uri| visit(uri, None))
+                .map_err(status)?,
+            _ => return Err(Status::Unsupported),
+        }
+        if c.cancelled() {
+            return Err(Status::Cancelled);
+        }
+        if h.revision() != q.revision || seen < skip {
+            return Err(Status::Stale);
+        }
+        Ok(out)
+    }
 }

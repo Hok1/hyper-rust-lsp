@@ -162,6 +162,21 @@ impl Connection {
         }
         self.session.reserve(self.working_bytes)
     }
+    pub(super) fn syntax(
+        &self,
+        id: &str,
+        uri: &str,
+        c: &Cancellation,
+    ) -> Result<Option<(usize, usize, Option<usize>)>> {
+        #[derive(serde::Deserialize)]
+        struct Syntax {
+            syntax: Option<(usize, usize, Option<usize>)>,
+        }
+        let packet = self
+            .read::<Option<Syntax>>(id, uri, c, |_, hosted| hosted)?
+            .ok_or(Error::BudgetExceeded)?;
+        Ok(packet.syntax)
+    }
     pub(super) fn load(&self, id: &str, uri: &str, text: &str, c: &Cancellation) -> Result<Packet> {
         self.read::<Option<Packet>>(id, uri, c, |_, hosted| hosted)?
             .ok_or(Error::BudgetExceeded)?
