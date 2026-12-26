@@ -10,6 +10,9 @@ pub(super) struct Graph {
     shapes: BTreeMap<usize, (usize, bool, usize, bool)>,
     types: BTreeMap<String, Option<usize>>,
     implementations: Vec<(usize, String, String)>,
+    // Trait row -> ordered type parameters, impl row -> supplied types.
+    // Absence means non-generic. None records an unsupported argument.
+    generics: BTreeMap<usize, Option<Vec<String>>>,
     gap: bool,
 }
 // Resolve only explicit paths within this crate. Never search by final segment.
@@ -32,10 +35,97 @@ fn qualify(module: &str, path: &syn::Path) -> Option<String> {
     }
     Some(base)
 }
+
+fn primitive(name: &str) -> bool {
+    matches!(
+        name,
+        "bool"
+            | "char"
+            | "str"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "f32"
+            | "f64"
+    )
+}
+
+fn arguments(
+    args: &syn::AngleBracketedGenericArguments,
+    generics: &syn::Generics,
+) -> Option<Vec<String>> {
+    args.args
+        .iter()
+        .map(|arg| {
+            let syn::GenericArgument::Type(syn::Type::Path(ty)) = arg else {
+                return None;
+            };
+            let id = ty.path.get_ident().filter(|_| ty.qself.is_none())?;
+            let name = id.to_string();
+            (primitive(&name) || generics.type_params().any(|p| p.ident == *id)).then_some(name)
+        })
+        .collect()
+}
+
 impl Graph {
+    fn compatible(
+        &self,
+        tr: usize,
+        implementation: usize,
+        declaration: &Declaration,
+        method: &Declaration,
+    ) -> bool {
+        let (Some(want), Some(got), Some(ret), Some(actual)) = (
+            &declaration.parameter_types,
+            &method.parameter_types,
+            &declaration.return_type,
+            &method.return_type,
+        ) else {
+            return false;
+        };
+        let bindings = match (self.generics.get(&tr), self.generics.get(&implementation)) {
+            (None, None) => None,
+            (Some(Some(params)), Some(Some(args))) if params.len() == args.len() => {
+                Some((params, args))
+            }
+            _ => return false,
+        };
+        let equal = |expected: &str, found: &str| {
+            let Some((params, args)) = bindings else {
+                return expected == found;
+            };
+            if let Some(i) = params.iter().position(|p| p == expected) {
+                return args[i] == found;
+            }
+            // Never substitute substrings, associated paths or ambiguous
+            // nested names. Equal spelling alone does not bind a parameter.
+            expected == found
+                && !expected
+                    .split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .any(|word| params.iter().zip(args).any(|(p, a)| p == word && p != a))
+        };
+        equal(ret, actual)
+            && want.len() == got.len()
+            && want
+                .iter()
+                .zip(got)
+                .all(|(a, b)| matches!((a,b),(Some(a),Some(b)) if equal(a,b)))
+    }
+
     pub(super) fn merge(&mut self, other: Self, doc: &Document, offset: usize, n: usize) {
         self.docs
             .extend(std::iter::repeat_n(std::sync::Arc::new(doc.clone()), n));
+        self.generics
+            .extend(other.generics.into_iter().map(|(i, x)| (i + offset, x)));
         self.shapes
             .extend(other.shapes.into_iter().map(|(i, x)| (i + offset, x)));
         for (name, id) in other.types {
@@ -64,6 +154,21 @@ impl Graph {
         );
     }
     pub fn record(&mut self, item: &Item, module: &str, name: &syn::Ident, row: usize) {
+        if let Item::Trait(t) = item
+            && !t.generics.params.is_empty()
+        {
+            self.generics.insert(
+                row,
+                t.generics
+                    .params
+                    .iter()
+                    .map(|param| match param {
+                        syn::GenericParam::Type(t) => Some(t.ident.to_string()),
+                        _ => None,
+                    })
+                    .collect(),
+            );
+        }
         match item {
             Item::Struct(_) | Item::Enum(_) | Item::Trait(_) => {
                 self.types
@@ -86,6 +191,15 @@ impl Graph {
                 {
                     self.gap = true;
                     return;
+                }
+                match &path.segments.last().unwrap().arguments {
+                    syn::PathArguments::None => {}
+                    syn::PathArguments::AngleBracketed(args) => {
+                        self.generics.insert(row, arguments(args, &i.generics));
+                    }
+                    syn::PathArguments::Parenthesized(_) => {
+                        self.generics.insert(row, None);
+                    }
                 }
                 if let (Some(tr), Some(ty)) = (qualify(module, path), qualify(module, &owner.path))
                 {
@@ -150,13 +264,7 @@ impl Graph {
                     let method = &rows[m];
                     let declaration = &rows[target];
                     if self.shapes.get(&m) != self.shapes.get(&target)
-                        || method.parameter_types != declaration.parameter_types
-                        || method.return_type != declaration.return_type
-                        || method.return_type.is_none()
-                        || method
-                            .parameter_types
-                            .as_ref()
-                            .is_none_or(|types| types.iter().any(Option::is_none))
+                        || !self.compatible(*t, *i, declaration, method)
                     {
                         gap = true;
                         continue;
