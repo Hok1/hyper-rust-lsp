@@ -980,7 +980,7 @@ fn nested_trait_arguments_keep_constructor_order_and_path_identity() {
         }}"
         );
         rt.apply(&[
-            saved("file:///demo/src/api.rs","pub trait Read<T,E> { fn read(&self)->::std::result::Result<::std::vec::Vec<T>, E>; }"),
+            saved("file:///demo/src/api.rs","pub trait Read<T,E> { fn read(&self)->::std::result::Result<::std::vec::Vec<T>, E,>; }"),
             saved(LIB,&code),
         ]).unwrap();
         let (p, h) = rust.connect("a", 65536).unwrap();
