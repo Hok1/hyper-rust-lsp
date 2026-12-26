@@ -76,17 +76,13 @@ impl SharedRust {
                 .strip_prefix(&prefix)
                 .filter(|p| p.ends_with(".rs"))
                 .ok_or(Error::Denied)?;
-            if text.len().saturating_mul(128).saturating_add(4096) > working_bytes {
-                return Err(Error::BudgetExceeded);
-            }
             let path = percent_encoding::percent_decode_str(file)
                 .decode_utf8()
                 .map_err(|_| Error::Invalid)?;
-            let bytes = hosted::extract(&workspace, &path, uri, text, c, &features)?;
-            if bytes.capacity() > working_bytes / 2 {
-                return Err(Error::BudgetExceeded);
-            }
-            Ok(bytes)
+            let capacity = working_bytes
+                .checked_sub(std::mem::size_of::<hyper_lsp_core::shared::Facts>())
+                .ok_or(Error::BudgetExceeded)?;
+            hosted::extract(&workspace, &path, uri, text, c, &features, capacity)
         })?;
         Ok(Self {
             working_bytes,
@@ -156,12 +152,6 @@ impl SharedRust {
     }
 }
 impl Connection {
-    fn temporary_lease(&self, text: &str) -> Result<Lease> {
-        if text.len().saturating_mul(128).saturating_add(4096) > self.working_bytes {
-            return Err(Error::BudgetExceeded);
-        }
-        self.session.reserve(self.working_bytes)
-    }
     pub(super) fn spacing(
         &self,
         id: &str,
@@ -268,7 +258,7 @@ impl Connection {
         if self.host.has_manifest() && !self.durable {
             match self.session.view(&self.spec, &uri) {
                 Err(Error::Missing) => {
-                    let _lease = self.temporary_lease(text)?;
+                    let _lease = self.session.reserve(self.working_bytes)?;
                     return Ok(Some(context.prepare(files, file, module, base, None, text)));
                 }
                 Err(e) => return Err(e),
