@@ -20,6 +20,7 @@ impl EditorProvider for RustProvider {
             index_version: 8,
             operations: if self.shared.is_some() {
                 vec![
+                    Kind::Completion,
                     Kind::Hover,
                     Kind::SignatureHelp,
                     Kind::Diagnostics,
@@ -115,7 +116,7 @@ impl EditorProvider for RustProvider {
             return Ok(batch);
         }
         let (pos, parameter) = match q.action {
-            Action::Hover(pos) => (pos, None),
+            Action::Completion { position, .. } | Action::Hover(position) => (position, None),
             Action::SignatureHelp(cursor) => {
                 let i = byte_offset(&snap.text, cursor).map_err(|_| Status::Error)?;
                 let packet = self
@@ -148,6 +149,17 @@ impl EditorProvider for RustProvider {
             cursor: None,
             include_declaration: None,
         };
+        if matches!(q.action, Action::Completion { .. }) {
+            let relative = doc.uri.strip_prefix(&self.root).ok_or(Status::Error)?;
+            let file = percent_encoding::percent_decode_str(relative)
+                .decode_utf8()
+                .map_err(|_| Status::Error)?;
+            return self
+                .with_snapshot(h, &request, c, |engine| {
+                    complete(&engine.index, &file, &snap.text, q, pos, c)
+                })
+                .map_err(super::hosted::facts::status)?;
+        }
         let page = self
             .run(h, &request, c)
             .map_err(super::hosted::facts::status)?;
@@ -217,4 +229,113 @@ fn word(text: &str, pos: Position) -> Outcome<Range> {
         start: position(text, start).map_err(|_| Status::Error)?,
         end: position(text, end).map_err(|_| Status::Error)?,
     })
+}
+
+// Use the parsed reference at the caret, never a short-name search across files.
+fn complete(
+    index: &crate::Index,
+    file: &str,
+    text: &str,
+    q: &Query,
+    pos: Position,
+    c: &Cancellation,
+) -> Outcome<Batch> {
+    let range = word(text, pos)?;
+    let start = byte_offset(text, range.start).map_err(|_| Status::Error)?;
+    let caret = byte_offset(text, pos).map_err(|_| Status::Error)?;
+    let end = byte_offset(text, range.end).map_err(|_| Status::Error)?;
+    let prefix = &text[start..caret];
+    let Some(part) = index.parts.get(file) else {
+        return gap("module not reachable");
+    };
+    let mut refs = part.refs.at(start);
+    let Some((row, path)) = refs.next() else {
+        return gap("no parsed Rust path");
+    };
+    if refs.next().is_some() || row.kind != crate::Kind::Reference || text[..start].ends_with('.') {
+        return gap("receiver or path is uncertain");
+    }
+    let Some((scope, ident)) = path.rsplit_once("::") else {
+        return gap("unknown scope");
+    };
+    if ident != &text[start..end] {
+        return gap("path segment not resolved");
+    }
+    let scopes = index.resolve(scope.to_owned());
+    let skip = q
+        .cursor
+        .as_deref()
+        .unwrap_or("0")
+        .parse::<usize>()
+        .map_err(|_| Status::Stale)?;
+    let mut count = 0;
+    let mut out = Batch {
+        partial_reason: Some(
+            "Rust path declarations only; local variables and inferred members are not enumerated"
+                .into(),
+        ),
+        ..Default::default()
+    };
+    for (owner, i) in &index.by_path {
+        if c.cancelled() {
+            return Err(Status::Cancelled);
+        }
+        let d = &owner.defs[*i];
+        let Some((module, name)) = d.path.rsplit_once("::") else {
+            continue;
+        };
+        if !name.starts_with(prefix)
+            || !scopes.contains(module)
+            || !matches!(
+                d.kind,
+                crate::Kind::Function
+                    | crate::Kind::Struct
+                    | crate::Kind::Enum
+                    | crate::Kind::Trait
+                    | crate::Kind::Type
+            )
+        {
+            continue;
+        }
+        let mut check = d.path.as_str();
+        let mut blocked = false;
+        while let Some((parent, _)) = check.rsplit_once("::") {
+            if index.relations().conditional.contains(check)
+                || (index.relations().private.contains(check)
+                    && part.module != parent
+                    && !part.module.starts_with(&format!("{parent}::")))
+            {
+                blocked = true;
+                break;
+            }
+            check = parent;
+        }
+        if blocked {
+            continue;
+        }
+        if count < skip {
+            count += 1;
+            continue;
+        }
+        if out.items.len() == q.limit {
+            out.next_cursor = Some(count.to_string());
+            break;
+        }
+        out.items.push(Entry::Completion {
+            id: format!("{}:{}:{}", d.file, d.path, d.start),
+            label: name.into(),
+            qualified_name: d.path.clone(),
+            kind: d.kind.label().into(),
+            type_name: None,
+            sort_key: d.path.clone(),
+            replace: Edit {
+                range,
+                expected: text[start..end].into(),
+                insert: name.into(),
+            },
+            imports: vec![],
+        });
+        count += 1;
+    }
+    Ok(out)
 }

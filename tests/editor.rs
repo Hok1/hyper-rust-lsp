@@ -182,3 +182,42 @@ fn malformed_or_clean_rust_never_gets_an_unverified_edit() {
         }
     }
 }
+
+#[test]
+fn completion_pages_filter_private_names_and_replace_prefix() {
+    let (rt, rust) = setup("mod api;\nfn f(){api::ad();}");
+    rt.apply(&[saved(API, "pub fn add(){} fn admin(){} pub fn adapt(){}")])
+        .unwrap();
+    let (p, h) = rust.connect("a", 65536).unwrap();
+    let e = Editor::new(&h, "a", &|| 1, Some(&p));
+    let c = Cancellation::default();
+    let mut ticket = Some(e.query(
+        "c",
+        doc(),
+        Action::Completion {
+            position: pos(14),
+            trigger: None,
+        },
+        1,
+    ));
+    let mut names = vec![];
+    while let Some(t) = ticket {
+        let page = e.run(t, &c);
+        assert_eq!(page.status, Status::Partial);
+        let [Entry::Completion { replace, label, .. }] = page.items.as_slice() else {
+            panic!("missing completion")
+        };
+        assert_eq!(replace.expected, "ad");
+        assert_eq!(
+            replace.range,
+            Range {
+                start: pos(12),
+                end: pos(14)
+            }
+        );
+        names.push(label.clone());
+        ticket = page.next;
+    }
+    assert_eq!(names, ["adapt", "add"]);
+    assert_eq!(rust.parses(), 2);
+}
