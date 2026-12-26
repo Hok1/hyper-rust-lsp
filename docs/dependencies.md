@@ -7,7 +7,7 @@
 | displaydoc | 0.2.7 | MIT OR Apache-2.0 |
 | equivalent | 1.0.3 | Apache-2.0 OR MIT |
 | form_urlencoded | 1.2.3 | MIT OR Apache-2.0 |
-| hyper-lsp-core | 0.1.3 | MIT |
+| hyper-lsp-core | 0.1.4 | MIT |
 | hashbrown | 0.17.2 | MIT OR Apache-2.0 |
 | icu_collections | 2.4.0 | Unicode-3.0 |
 | icu_locale_core | 2.4.0 | Unicode-3.0 |

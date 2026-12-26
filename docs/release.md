@@ -31,15 +31,15 @@ python scripts/measure.py x86_64-pc-windows-msvc
 
 ~~~sh
 sha256sum -c SHA256SUMS
-gh workflow run publish.yml --ref main -f run_id=SUCCESSFUL_PUSH_RUN_ID -f tag=v0.1.3
+gh workflow run publish.yml --ref main -f run_id=SUCCESSFUL_PUSH_RUN_ID -f tag=v0.1.4
 ~~~
 
 第一条在完整下载目录运行。第二条仅供维护者在通过门禁后使用，版本与运行编号按实际替换。
 
-## v0.1.3 来源校验
+## v0.1.4 来源校验
 
 CI 只从不链接 SQLite 的构建中选择发布资产。解包后验证版本、H1、stdio 和拒绝磁盘选项。按获胜参数额外启用 sqlite 构建一次，测试两次独立 index 的缓存统计，并在 JSON 的 sqlite_comparison 记录体积。两个对照宿主都创建 Core Runtime，Rust 宿主额外绑定 SharedRust。链接文件的差值不能代替 Desktop 的实际体积。发布任务在创建新标签前对所有文件生成并验证 GitHub 构建来源证明。
 
 ~~~powershell
-gh attestation verify hyper-rust-lsp-v0.1.3-x86_64-pc-windows-msvc.tar.xz -R Hok1/hyper-rust-lsp --source-digest $commit --signer-workflow Hok1/hyper-rust-lsp/.github/workflows/publish.yml
+gh attestation verify hyper-rust-lsp-v0.1.4-x86_64-pc-windows-msvc.tar.xz -R Hok1/hyper-rust-lsp --source-digest $commit --signer-workflow Hok1/hyper-rust-lsp/.github/workflows/publish.yml
 ~~~

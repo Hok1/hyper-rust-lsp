@@ -1,6 +1,6 @@
-# Rust 共享文件事实 · Windows x64 v0.1.3
+# Rust 共享文件事实 · Windows x64 v0.1.4
 
-基于 Rust v0.1.0 f72191734a039e792916dda49492cf7e59f79dcf。Cargo.toml、Cargo.lock、docs/CORE_REVISION 固定 Core 27de6fd9ac58bda3bf256ddd8e1f57b82f88e5c9。默认不启用 SQLite。
+基于 Rust v0.1.0 f72191734a039e792916dda49492cf7e59f79dcf。Cargo.toml、Cargo.lock、docs/CORE_REVISION 固定 Core 8e1b28e568a1364865430d124597695585d1404b。默认不启用 SQLite。
 
 ## 复现
 
@@ -28,7 +28,7 @@ $cache 表示已创建、仅当前用户可访问、工程外且本次授权专�
 
 ## 分批释放已保存源码
 
-宿主消费完查询结果并释放文本引用后，可按当前会话和 revision 调用 Core 的 `Runtime::release_saved`。旧票据随即过期，已释放的模块不再可见，缺失模块的查询保持 Partial。宿主保留完整授权清单，重新核实源码后通过 Saved 提交。启用 SQLite 时，相同内容可复用持久事实，修改内容仅重新提取受影响文件。真实删除仍使用 Deleted。默认内存模式不保证释放后免解析。见 [跨文件导航和重新授权测试](../tests/persisted.rs)。
+启用 SQLite 的宿主可用同一会话的 Session::facts_batch 预热每组 1 至 32 个不同的已保存 Rust 文件视图。视图使用 SharedRust::analysis 注册的配置。H1 与 Hosted 复用同一份 Core 事实。失败组不得计入完整覆盖，模块与依赖仍需按当前授权快照绑定。普通查询保持按需读取。宿主消费完查询结果并释放文本引用后，可按当前会话和 revision 调用 Core 的 `Runtime::release_saved`。旧票据随即过期，已释放的模块不再可见，缺失模块的查询保持 Partial。宿主保留完整授权清单，重新核实源码后通过 Saved 提交。启用 SQLite 时，相同内容可复用持久事实，修改内容仅重新提取受影响文件。真实删除仍使用 Deleted。默认内存模式不保证释放后免解析。见 [跨文件导航和重新授权测试](../tests/persisted.rs)。
 
 ## 入口和所有权
 

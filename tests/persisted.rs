@@ -75,6 +75,33 @@ fn check(rust: &SharedRust, id: &str, line: u32) {
 }
 
 #[test]
+fn batch_warms_h1_and_hosted_across_release_and_restart() {
+    let dir = Scratch::new("batch");
+    let budget = Arc::new(Budget::new(8 << 20));
+    let c = Cancellation::default();
+    for cold in [true, false] {
+        let rt = dir.open(&budget);
+        let rust = SharedRust::install(&rt, ROOT, "pair_api", 2 << 20).unwrap();
+        let host = rt.session("batch").unwrap();
+        sources(&rt, BASE);
+        if cold {
+            let views = [LIB, MODEL].map(|uri| host.view(rust.analysis(), uri).unwrap());
+            assert_eq!(host.facts_batch(&views, &c).unwrap().len(), 2);
+            assert_eq!(rt.cache_stats().unwrap().writes, 2);
+            assert_eq!(rust.parses(), 2);
+        }
+        check(&rust, "reader", 0);
+        assert_eq!(rust.parses(), if cold { 2 } else { 0 });
+        if !cold {
+            assert_eq!(rt.cache_stats().unwrap().hits, 2);
+        }
+        rt.release_saved(&host, host.revision(), &[LIB, MODEL], &c)
+            .unwrap();
+    }
+    assert_eq!(budget.in_use(), 0);
+}
+
+#[test]
 fn released_module_needs_resubmission_before_sqlite_reuse() {
     let dir = Scratch::new("release");
     let budget = Arc::new(Budget::new(8 << 20));
