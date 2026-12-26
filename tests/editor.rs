@@ -112,3 +112,73 @@ fn signature_tracks_nested_arguments_and_utf16() {
     }
     assert_eq!(rust.parses(), 2);
 }
+#[test]
+fn syntax_diagnostic_never_claims_semantic_coverage() {
+    let code = "fn f(){\r\n    let x = 3\r\n    let y = x;\r\n}";
+    let (_rt, rust) = setup(code);
+    let (p, h) = rust.connect("a", 65536).unwrap();
+    let e = Editor::new(&h, "a", &|| 1, Some(&p));
+    let c = Cancellation::default();
+    let ask = |op| e.run(e.query("d", doc(), op, 10), &c);
+    let page = ask(Action::Diagnostics(hyper_lsp_core::editor::Scope::File));
+    assert_eq!(page.status, Status::Partial);
+    let [
+        Entry::Diagnostic {
+            id,
+            location,
+            fix_ids,
+            ..
+        },
+    ] = page.items.as_slice()
+    else {
+        panic!("expected parser diagnostic")
+    };
+    assert_eq!(fix_ids.len(), 1);
+    let act = ask(Action::CodeActions {
+        diagnostic_id: id.clone(),
+        range: location.range,
+    });
+    let [Entry::CodeAction { edits, .. }] = act.items.as_slice() else {
+        panic!("expected a syntax repair")
+    };
+    assert_eq!(
+        apply_edits(code, edits).unwrap(),
+        code.replace("3\r", "3;\r")
+    );
+    assert!(
+        ask(Action::CodeActions {
+            diagnostic_id: "wrong".into(),
+            range: location.range
+        })
+        .items
+        .is_empty()
+    );
+}
+
+#[test]
+fn malformed_or_clean_rust_never_gets_an_unverified_edit() {
+    for code in [
+        "fn f(){let a = 1;}",
+        "fn f(){let a = ;}",
+        "fn f(){let x = 1 // keep\nlet y=x;}",
+    ] {
+        let (_rt, rust) = setup(code);
+        let (p, h) = rust.connect("a", 65536).unwrap();
+        let e = Editor::new(&h, "a", &|| 1, Some(&p));
+        let page = e.run(
+            e.query(
+                "d",
+                doc(),
+                Action::Diagnostics(hyper_lsp_core::editor::Scope::File),
+                10,
+            ),
+            &Cancellation::default(),
+        );
+        assert_eq!(page.status, Status::Partial);
+        assert!(!page.complete);
+        assert_eq!(page.items.len(), usize::from(!code.contains("1;}")));
+        for item in page.items {
+            assert!(matches!(item,Entry::Diagnostic{fix_ids,..} if fix_ids.is_empty()));
+        }
+    }
+}

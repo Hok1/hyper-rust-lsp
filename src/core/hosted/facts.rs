@@ -10,6 +10,7 @@ pub(in crate::core) struct Packet {
     pub(super) children: Option<Vec<String>>,
     rows: Vec<Row>,
     calls: Vec<Call>,
+    pub(in crate::core) syntax: Option<(usize, usize, Option<usize>)>,
     graph: links::Graph,
     gap: bool,
 }
@@ -88,7 +89,17 @@ pub(in crate::core) fn extract(
         if let Some(counter) = &features.counter {
             counter.fetch_add(1, Ordering::Relaxed);
         }
-        let ast = syn::parse_file(text).ok();
+        let parsed = syn::parse_file(text);
+        let syntax = parsed.as_ref().err().map(|e| {
+            let span = e.span().byte_range();
+            let repair = if e.to_string().contains("expected `;`") {
+                verified_semicolon(text, span.start, features)
+            } else {
+                None
+            };
+            (span.start, span.end, repair)
+        });
+        let ast = parsed.ok();
         let mut model = Model {
             offsets: true,
             graph: Some(links::Graph::default()),
@@ -142,6 +153,7 @@ pub(in crate::core) fn extract(
         check(c)?;
         let packet = Packet {
             calls: calls.0,
+            syntax,
             children,
             rows: model.rows.into_iter().map(Row).collect(),
             graph: model.graph.unwrap(),
@@ -231,4 +243,27 @@ impl Packet {
             call.method,
         ))
     }
+}
+
+// Limit automatic suggestions to two adjacent let statements. Require a
+// successful parse of the complete proposed document before offering an edit.
+fn verified_semicolon(text: &str, at: usize, features: &crate::Features) -> Option<usize> {
+    if !text.get(at..)?.starts_with("let ") {
+        return None;
+    }
+    let before = text.get(..at)?;
+    let end = before.trim_end().len();
+    if !before[end..].contains('\n') {
+        return None;
+    }
+    let line = before[..end].lines().next_back()?.trim_start();
+    if !line.starts_with("let ") || line.contains("//") || !line.contains('=') {
+        return None;
+    }
+    let mut fixed = text.to_string();
+    fixed.insert(end, ';');
+    if let Some(counter) = &features.counter {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+    syn::parse_file(&fixed).ok().map(|_| end)
 }
