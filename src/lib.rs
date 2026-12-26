@@ -1591,6 +1591,7 @@ impl MacroScope {
             "debug_assert_eq",
             "debug_assert_ne",
             "json",
+            "serde_json",
         ];
         NAMES.iter().position(|&n| n == name).map_or(0, |i| 1 << i)
     }
@@ -1598,6 +1599,10 @@ impl MacroScope {
         for item in items {
             if let Item::Use(u) = item {
                 self.bind(&u.tree, None)
+            } else if let Item::Mod(m) = item
+                && m.ident == "serde_json"
+            {
+                self.0 |= Self::bit("serde_json");
             }
         }
         self
@@ -1636,12 +1641,66 @@ impl MacroScope {
         }
     }
 }
+// Keep the original spans. Collect first so an unsupported key or a
+// malformed sibling cannot leak a prefix of supposedly proven references.
+fn json_values(m: &syn::Macro) -> syn::Result<Vec<syn::Expr>> {
+    use syn::parse::{ParseStream, Parser};
+    enum Container {
+        Root,
+        Object,
+        Array,
+    }
+    let mut work = vec![(Container::Root, m.tokens.clone())];
+    let mut values = Vec::new();
+    while let Some((container, tokens)) = work.pop() {
+        let parse = |input: ParseStream<'_>| -> syn::Result<()> {
+            loop {
+                if !matches!(container, Container::Root) && input.is_empty() {
+                    break;
+                }
+                if matches!(container, Container::Object) {
+                    input.parse::<syn::LitStr>()?;
+                    input.parse::<syn::Token![:]>()?;
+                }
+                if input.peek(syn::token::Brace) {
+                    let inner;
+                    syn::braced!(inner in input);
+                    work.push((Container::Object, inner.parse()?));
+                } else if input.peek(syn::token::Bracket) {
+                    let inner;
+                    syn::bracketed!(inner in input);
+                    work.push((Container::Array, inner.parse()?));
+                } else {
+                    let value = input.parse::<syn::Expr>()?;
+                    if !matches!(&value,syn::Expr::Path(p) if p.path.is_ident("null")) {
+                        values.push(value);
+                    }
+                }
+                if input.is_empty() || matches!(container, Container::Root) {
+                    break;
+                }
+                input.parse::<syn::Token![,]>()?;
+            }
+            Ok(())
+        };
+        parse.parse2(tokens)?;
+    }
+    Ok(values)
+}
+
 struct References<'a> {
     shadowed: MacroScope,
     idx: &'a mut Index,
     module: &'a str,
 }
 impl References<'_> {
+    fn opaque_arguments(&mut self, m: &syn::Macro) {
+        let delimiters = m.delimiter.span();
+        self.idx
+            .relations_mut()
+            .opaque_macros
+            .push(delimiters.open().byte_range().end..delimiters.close().byte_range().start);
+    }
     fn record(&mut self, name: String, id: &syn::Ident) {
         let r = id.span().byte_range();
         let path = self.idx.path(self.module, &name);
@@ -1695,12 +1754,10 @@ impl<'ast> syn::visit::Visit<'ast> for References<'_> {
     fn visit_macro(&mut self, m: &'ast syn::Macro) {
         // Read explicit paths only. Never expand a project macro.
         let name = path_name(&m.path);
-        if self.shadowed.0 & MacroScope::bit(&name) != 0 {
-            let delimiters = m.delimiter.span();
-            self.idx
-                .relations_mut()
-                .opaque_macros
-                .push(delimiters.open().byte_range().end..delimiters.close().byte_range().start);
+        if self.shadowed.0 & MacroScope::bit(&name) != 0
+            || (name == "serde_json::json" && self.shadowed.0 & MacroScope::bit("serde_json") != 0)
+        {
+            self.opaque_arguments(m);
             if let Some(id) = m.path.get_ident() {
                 self.record(format!("macro::{id}"), id)
             }
@@ -1736,8 +1793,6 @@ impl<'ast> syn::visit::Visit<'ast> for References<'_> {
             name.as_str(),
             "format"
                 | "tokio::join"
-                | "json"
-                | "serde_json::json"
                 | "assert"
                 | "assert_eq"
                 | "assert_ne"
@@ -1751,24 +1806,14 @@ impl<'ast> syn::visit::Visit<'ast> for References<'_> {
                 self.visit_expr(e)
             }
         }
-        if matches!(name.as_str(), "serde_json::json" | "json")
-            && let Ok(values) = m.parse_body_with(|input: syn::parse::ParseStream| {
-                let object;
-                syn::braced!(object in input);
-                let mut values = Vec::new();
-                while !object.is_empty() {
-                    object.parse::<syn::LitStr>()?;
-                    object.parse::<syn::Token![:]>()?;
-                    values.push(object.parse::<syn::Expr>()?);
-                    if !object.is_empty() {
-                        object.parse::<syn::Token![,]>()?;
+        if matches!(name.as_str(), "serde_json::json" | "json") {
+            match json_values(m) {
+                Ok(values) => {
+                    for value in values {
+                        self.visit_expr(&value)
                     }
                 }
-                Ok(values)
-            })
-        {
-            for expr in &values {
-                self.visit_expr(expr);
+                Err(_) => self.opaque_arguments(m),
             }
         }
         if m.path.is_ident("macro_rules") {

@@ -790,3 +790,60 @@ fn macro_shadowing_respects_textual_order_and_block_boundaries() {
         assert_eq!(r["items"].as_array().unwrap().len(), n, "line {line}");
     }
 }
+
+#[test]
+fn json_nested_values_resolve_calls_but_not_keys_or_literals() {
+    let source = r#"fn load()->u8{1}
+fn main(){
+let _=serde_json::json!({"load": [{"x": load()},null,{"items":[load(),]},], "text":"load()"});
+let _=serde_json::json!([{"a":{"b":load()}},load()]);
+}"#;
+    let mut input = files();
+    input[5].1 = source;
+    let p = create_provider("file:///pair", "W", input).unwrap();
+    let mut refs = query("references", 0, 3);
+    refs["includeDeclaration"] = json!(false);
+    assert_eq!(p.query(&refs)["items"].as_array().unwrap().len(), 4);
+    for (line, expected) in [
+        (2, [false, true, true, false].as_slice()),
+        (3, [true, true].as_slice()),
+    ] {
+        let positions = source
+            .lines()
+            .nth(line)
+            .unwrap()
+            .match_indices("load")
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>();
+        assert_eq!(positions.len(), expected.len());
+        for (col, yes) in positions.into_iter().zip(expected) {
+            let page = p.query(&query("definition", line as u32, col as u32));
+            if *yes {
+                assert_eq!(
+                    page["items"][0]["range"]["start"],
+                    json!({"line":0,"character":3}),
+                    "{line}:{col}"
+                );
+                assert_eq!(page["items"][0]["confidence"], "exact");
+            } else {
+                assert_eq!(page["items"], json!([]));
+            }
+        }
+    }
+}
+
+#[test]
+fn malformed_and_shadowed_json_never_publish_partial_call_paths() {
+    for code in [
+        r#"fn load(){} fn f(){let _=serde_json::json!({"a":load(),"bad":});}"#,
+        r#"fn load(){} use other as serde_json; fn f(){serde_json::json!([load()]);}"#,
+        r#"fn load(){} use other::json; fn f(){json!({"items":[load()]});}"#,
+    ] {
+        let mut input = files();
+        input[5].1 = code;
+        let p = create_provider("file:///pair", "W", input).unwrap();
+        let page = p.query(&query("definition", 0, code.rfind("load").unwrap() as u32));
+        assert_eq!(page["items"], json!([]));
+        assert_eq!(page["status"], "partial");
+    }
+}
