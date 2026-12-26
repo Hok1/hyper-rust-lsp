@@ -118,12 +118,15 @@ impl RustProvider {
         let mut files = Files::new();
         let mut left = b.capacity;
         let mut document_seen = r.document.is_none();
-        for uri in h.list() {
+        let manifest = self.shared.as_ref().is_some_and(|s| s.manifest);
+        let mut deferred = std::collections::BTreeMap::new();
+        let placeholder: Arc<str> = Arc::from("");
+        let mut accept = |uri: &str| -> Result<()> {
             if c.cancelled() {
                 return Err(Error::Cancelled);
             }
             if !uri.ends_with(".rs") && !uri.ends_with("/Cargo.toml") {
-                continue;
+                return Ok(());
             }
             let relative = uri.strip_prefix(&self.root).ok_or(Error::Denied)?;
             let path = percent_encoding::percent_decode_str(relative)
@@ -134,7 +137,19 @@ impl RustProvider {
             {
                 return Err(Error::Denied);
             }
-            let snapshot = h.read(&r.session_id, &uri)?;
+            if manifest
+                && uri.ends_with(".rs")
+                && !r.document.as_ref().is_some_and(|d| d.uri == uri)
+            {
+                left = left.checked_sub(path.len()).ok_or(Error::BudgetExceeded)?;
+                let name = path.into_owned();
+                if files.insert(name.clone(), placeholder.clone()).is_some() {
+                    return Err(Error::Invalid);
+                }
+                deferred.insert(name, uri.to_owned());
+                return Ok(());
+            }
+            let snapshot = h.read(&r.session_id, uri)?;
             if snapshot.revision != r.revision {
                 return Err(Error::Stale);
             }
@@ -152,12 +167,42 @@ impl RustProvider {
             if files.insert(path.into_owned(), snapshot.text).is_some() {
                 return Err(Error::Invalid);
             }
+            Ok(())
+        };
+        if manifest {
+            h.visit_files(&r.session_id, r.revision, c, &mut accept)?;
+        } else {
+            for uri in h.list() {
+                accept(&uri)?;
+            }
         }
         if !document_seen {
             return Err(Error::Missing);
         }
         if let Some(connection) = &self.shared {
-            let index = connection.index(&files, &b.engine.features, c)?;
+            let remaining = std::sync::atomic::AtomicUsize::new(left);
+            let read = |file: &str| {
+                let Some(uri) = deferred.get(file) else {
+                    return Ok(files[file].clone());
+                };
+                let snap = h.read(&r.session_id, uri)?;
+                if snap.revision != r.revision {
+                    return Err(Error::Stale);
+                }
+                use std::sync::atomic::Ordering::Relaxed;
+                remaining
+                    .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(snap.text.len()))
+                    .map_err(|_| Error::BudgetExceeded)?;
+                Ok(snap.text)
+            };
+            let index = connection.index(&files, &b.engine.features, c, &read)?;
+            if manifest {
+                for (path, part) in &index.parts {
+                    if let Some(text) = &part.source {
+                        files.insert(path.clone(), text.clone());
+                    }
+                }
+            }
             if h.revision() != r.revision {
                 return Err(Error::Stale);
             }

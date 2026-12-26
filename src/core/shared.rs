@@ -6,6 +6,7 @@ use hyper_lsp_core::shared::{Analysis, Runtime, Session};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub struct SharedRust {
+    working_bytes: usize,
     runtime: Runtime,
     root: String,
     spec: Analysis,
@@ -13,6 +14,9 @@ pub struct SharedRust {
     target: Option<Arc<TrustedLibraryTarget>>,
 }
 pub(crate) struct Connection {
+    pub(super) manifest: bool,
+    working_bytes: usize,
+    features: Features,
     session: Arc<Session>,
     pub(super) owns_session: bool,
     pub(super) counter: Arc<AtomicUsize>,
@@ -74,6 +78,7 @@ impl SharedRust {
             Ok(bytes)
         })?;
         Ok(Self {
+            working_bytes,
             runtime: rt.clone(),
             root: root.into(),
             spec,
@@ -88,27 +93,50 @@ impl SharedRust {
         &self.spec
     }
     pub fn connect(&self, id: &str, lease: usize) -> Result<(RustProvider, Handle)> {
-        self.attach(self.runtime.session(id)?, lease, true)
+        self.attach(self.runtime.session(id)?, lease, true, None)
     }
     /// Borrow the host's existing session when multiple languages share it.
     /// Only the owner may detach that session from Core.
     pub fn bind(&self, session: Arc<Session>, lease: usize) -> Result<(RustProvider, Handle)> {
-        self.attach(session, lease, false)
+        self.attach(session, lease, false, None)
+    }
+    /// Bind a borrowed session to the host's authorized, revision-pinned manifest.
+    /// Discard both provider and handle after a revision change.
+    pub fn bind_with_files(
+        &self,
+        session: Arc<Session>,
+        files: Arc<dyn hyper_lsp_core::shared::WorkspaceFiles>,
+        lease: usize,
+    ) -> Result<(RustProvider, Handle)> {
+        self.attach(session, lease, false, Some(files))
     }
     fn attach(
         &self,
         session: Arc<Session>,
         lease: usize,
         owns_session: bool,
+        files: Option<Arc<dyn hyper_lsp_core::shared::WorkspaceFiles>>,
     ) -> Result<(RustProvider, Handle)> {
         if session.handle().workspace != self.runtime.scope() {
             return Err(Error::Denied);
         }
-        let mut p = create_provider(session.clone(), &self.root)?;
+        let manifest = files.is_some();
+        let host = files.map_or_else(
+            || session.handle(),
+            |files| session.handle_with_files(files),
+        );
+        let mut p = create_provider(host.host, &self.root)?;
         p.target = self.target.clone();
         p.shared = Some(Connection {
             counter: self.parses.clone(),
             owns_session,
+            manifest,
+            working_bytes: self.working_bytes,
+            features: Features {
+                counter: Some(self.parses.clone()),
+                target: self.target.clone(),
+                ..Default::default()
+            },
             session,
             root: self.root.clone(),
             spec: self.spec.clone(),
@@ -119,19 +147,52 @@ impl SharedRust {
 }
 impl Connection {
     pub(super) fn load(&self, uri: &str, text: &str, c: &Cancellation) -> Result<Packet> {
-        self.read::<Option<Packet>>(uri, c, |_, hosted| hosted)?
+        self.read::<Option<Packet>>(uri, text, c, |_, hosted| hosted)?
             .ok_or(Error::BudgetExceeded)?
             .restore(text)
     }
     fn read<T: serde::de::DeserializeOwned>(
         &self,
         uri: &str,
+        text: &str,
         c: &Cancellation,
         projection: impl for<'a> FnOnce(&'a [u8], &'a [u8]) -> &'a [u8],
     ) -> Result<T> {
-        let ticket = self.session.view(&self.spec, uri)?;
-        let data = self.session.facts(&ticket, c)?;
-        let bytes = data.as_slice();
+        let (resident, temporary, _lease);
+        let bytes = match self.session.view(&self.spec, uri) {
+            Ok(ticket) => {
+                resident = self.session.facts(&ticket, c)?;
+                resident.as_slice()
+            }
+            Err(Error::Missing) if self.manifest => {
+                // Only text read by the bound handle. Never inject Saved or
+                // mutate the session during a manifest traversal.
+                let path = uri
+                    .strip_prefix(&self.root)
+                    .filter(|p| p.ends_with(".rs"))
+                    .ok_or(Error::Denied)?;
+                let file = percent_encoding::percent_decode_str(path)
+                    .decode_utf8()
+                    .map_err(|_| Error::Invalid)?;
+                if text.len().saturating_mul(128).saturating_add(4096) > self.working_bytes {
+                    return Err(Error::BudgetExceeded);
+                }
+                _lease = self.session.reserve(self.working_bytes)?;
+                temporary = hosted::extract(
+                    &self.session.handle().workspace,
+                    &file,
+                    uri,
+                    text,
+                    c,
+                    &self.features,
+                )?;
+                if temporary.capacity() > self.working_bytes / 2 {
+                    return Err(Error::BudgetExceeded);
+                }
+                temporary.as_slice()
+            }
+            Err(e) => return Err(e),
+        };
         let (header, payload) = bytes.split_at_checked(4).ok_or(Error::Invalid)?;
         let boundary = u32::from_le_bytes(header.try_into().map_err(|_| Error::Invalid)?) as usize;
         let (nav, hosted) = payload
@@ -144,8 +205,9 @@ impl Connection {
         files: &Files,
         features: &Arc<Features>,
         c: &Cancellation,
+        read: &crate::SourceReader,
     ) -> Result<Arc<Index>> {
-        let reuse = crate::Reuse::Shared(self, c);
+        let reuse = crate::Reuse::Shared(self, c, read);
         // Bound the depth of module traversal on the host thread. A fallback
         // parser always runs on an isolated stack, even for a small crate.
         let index = if files.len() <= 32 {
@@ -169,7 +231,7 @@ impl Connection {
         &self,
         context: &Index,
         files: &Files,
-        file: &str,
+        (file, text): (&str, &Arc<str>),
         module: &str,
         base: &str,
         c: &Cancellation,
@@ -193,7 +255,7 @@ impl Connection {
                 .map_err(|_| Error::Invalid)?
                 .into()
         };
-        let Some(mut part) = self.read::<Option<Index>>(&uri, c, |nav, _| nav)? else {
+        let Some(mut part) = self.read::<Option<Index>>(&uri, text, c, |nav, _| nav)? else {
             return Ok(None);
         };
         if part.filename.as_ref() != file
@@ -202,7 +264,6 @@ impl Connection {
         {
             return Err(Error::Invalid);
         }
-        let text = &files[file];
         part.features = context.features.clone();
         part.source = Some(text.clone());
         part.lines = std::iter::once(0)
