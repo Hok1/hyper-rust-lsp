@@ -230,6 +230,13 @@ fn complete(
         return gap("path segment not resolved");
     }
     let scopes = index.resolve(scope.to_owned());
+    // Only an unqualified occurrence in a direct child can inherit a
+    // private declaration from this file via a proven parent import.
+    let parent_scope = !text[..start].trim_end().ends_with("::")
+        && scope
+            .rsplit_once("::")
+            .is_some_and(|(parent, _)| parent == part.module)
+        && !index.relations().unresolved_globs.contains(scope);
     let skip = q
         .cursor
         .as_deref()
@@ -253,7 +260,6 @@ fn complete(
             continue;
         };
         if !name.starts_with(prefix)
-            || !scopes.contains(module)
             || !matches!(
                 d.kind,
                 crate::Kind::Function
@@ -264,6 +270,18 @@ fn complete(
             )
         {
             continue;
+        }
+        if !scopes.contains(module) {
+            if !parent_scope || module != part.module || d.file.as_ref() != file {
+                continue;
+            }
+            let key = format!("{scope}::{name}");
+            let rel = index.relations();
+            if rel.uncertain_imports.contains(&key)
+                || !matches!(rel.aliases.get(&key).map(Vec::as_slice),Some([only]) if *only==d.path)
+            {
+                continue;
+            }
         }
         let mut check = d.path.as_str();
         let mut blocked = false;
