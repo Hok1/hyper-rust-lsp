@@ -127,3 +127,34 @@ fn broken_nonresident_module_parses_once_and_stays_partial() {
     assert!(page.direct(&q).is_none());
     assert_eq!(rust.parses(), 3);
 }
+
+#[cfg(all(windows, feature = "sqlite"))]
+#[test]
+fn released_cross_crate_facts_reopen_and_recheck_text() {
+    let dir = std::env::temp_dir().join(format!("rust-manifest-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    for (pass, expected, hits) in [(0, 3, 0), (1, 0, 3), (2, 1, 2)] {
+        let rt = Runtime::open_cached("w", ROOT, Arc::new(Budget::new(8 << 20)), &dir, 4_000_000)
+            .unwrap();
+        let rust = SharedRust::install(&rt, ROOT, "demo", 1 << 20).unwrap();
+        let mut files = inventory();
+        if pass == 2 {
+            files.0.insert(MODEL.into(), "\npub trait Render {}".into());
+        }
+        let (p, h) = rust
+            .bind_with_files(rt.session("a").unwrap(), Arc::new(files), 65536)
+            .unwrap();
+        let q:Request=serde_json::from_value(serde_json::json!({"contract":"H1","workspaceId":"w","requestId":"alias","sessionId":"a","revision":h.revision(),"operation":"definition","document":{"uri":MAIN,"version":1},"position":{"line":2,"character":14}})).unwrap();
+        let page = collect(&p, &h, &q, &Cancellation::default());
+        let hit = page.direct(&q).unwrap();
+        assert_eq!(hit.uri, MODEL);
+        if pass == 2 {
+            assert_eq!(hit.range.start.line, 1);
+        }
+        assert_eq!(rust.parses(), expected);
+        assert_eq!(rt.cache_stats().unwrap().hits, hits);
+        assert_eq!(q.revision, h.revision());
+        assert!(h.list().is_empty());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

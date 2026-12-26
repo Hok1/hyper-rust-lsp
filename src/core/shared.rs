@@ -14,9 +14,9 @@ pub struct SharedRust {
     target: Option<Arc<TrustedLibraryTarget>>,
 }
 pub(crate) struct Connection {
-    pub(super) manifest: bool,
+    host: Arc<dyn HostServices>,
+    durable: bool,
     working_bytes: usize,
-    features: Features,
     session: Arc<Session>,
     pub(super) owns_session: bool,
     pub(super) counter: Arc<AtomicUsize>,
@@ -120,7 +120,7 @@ impl SharedRust {
         if session.handle().workspace != self.runtime.scope() {
             return Err(Error::Denied);
         }
-        let manifest = files.is_some();
+
         let host = files.map_or_else(
             || session.handle(),
             |files| session.handle_with_files(files),
@@ -130,13 +130,12 @@ impl SharedRust {
         p.shared = Some(Connection {
             counter: self.parses.clone(),
             owns_session,
-            manifest,
+            host: p.host.clone(),
+            #[cfg(all(windows, feature = "sqlite"))]
+            durable: self.runtime.cache_stats().is_ok(),
+            #[cfg(not(all(windows, feature = "sqlite")))]
+            durable: false,
             working_bytes: self.working_bytes,
-            features: Features {
-                counter: Some(self.parses.clone()),
-                target: self.target.clone(),
-                ..Default::default()
-            },
             session,
             root: self.root.clone(),
             spec: self.spec.clone(),
@@ -152,50 +151,25 @@ impl Connection {
         }
         self.session.reserve(self.working_bytes)
     }
-    pub(super) fn load(&self, uri: &str, text: &str, c: &Cancellation) -> Result<Packet> {
-        self.read::<Option<Packet>>(uri, text, c, |_, hosted| hosted)?
+    pub(super) fn load(&self, id: &str, uri: &str, text: &str, c: &Cancellation) -> Result<Packet> {
+        self.read::<Option<Packet>>(id, uri, c, |_, hosted| hosted)?
             .ok_or(Error::BudgetExceeded)?
             .restore(text)
     }
     fn read<T: serde::de::DeserializeOwned>(
         &self,
+        id: &str,
         uri: &str,
-        text: &str,
         c: &Cancellation,
         projection: impl for<'a> FnOnce(&'a [u8], &'a [u8]) -> &'a [u8],
     ) -> Result<T> {
-        let (resident, temporary, _lease);
-        let bytes = match self.session.view(&self.spec, uri) {
-            Ok(ticket) => {
-                resident = self.session.facts(&ticket, c)?;
-                resident.as_slice()
-            }
-            Err(Error::Missing) if self.manifest => {
-                // Only text read by the bound handle. Never inject Saved or
-                // mutate the session during a manifest traversal.
-                let path = uri
-                    .strip_prefix(&self.root)
-                    .filter(|p| p.ends_with(".rs"))
-                    .ok_or(Error::Denied)?;
-                let file = percent_encoding::percent_decode_str(path)
-                    .decode_utf8()
-                    .map_err(|_| Error::Invalid)?;
-                _lease = self.temporary_lease(text)?;
-                temporary = hosted::extract(
-                    &self.session.handle().workspace,
-                    &file,
-                    uri,
-                    text,
-                    c,
-                    &self.features,
-                )?;
-                if temporary.capacity() > self.working_bytes / 2 {
-                    return Err(Error::BudgetExceeded);
-                }
-                temporary.as_slice()
-            }
-            Err(e) => return Err(e),
+        let facts = if self.host.has_manifest() {
+            self.host.file_facts(id, &self.spec, uri, c)?
+        } else {
+            self.session
+                .facts(&self.session.view(&self.spec, uri)?, c)?
         };
+        let bytes = facts.as_slice();
         let (header, payload) = bytes.split_at_checked(4).ok_or(Error::Invalid)?;
         let boundary = u32::from_le_bytes(header.try_into().map_err(|_| Error::Invalid)?) as usize;
         let (nav, hosted) = payload
@@ -205,12 +179,13 @@ impl Connection {
     }
     pub(super) fn index(
         &self,
+        id: &str,
         files: &Files,
         features: &Arc<Features>,
         c: &Cancellation,
         read: &crate::SourceReader,
     ) -> Result<Arc<Index>> {
-        let reuse = crate::Reuse::Shared(self, c, read);
+        let reuse = crate::Reuse::Shared(self, (id, c), read);
         // Bound the depth of module traversal on the host thread. A fallback
         // parser always runs on an isolated stack, even for a small crate.
         let index = if files.len() <= 32 {
@@ -237,7 +212,7 @@ impl Connection {
         (file, text): (&str, &Arc<str>),
         module: &str,
         base: &str,
-        c: &Cancellation,
+        (id, c): (&str, &Cancellation),
     ) -> Result<Option<Arc<Index>>> {
         if c.cancelled() {
             return Err(Error::Cancelled);
@@ -253,9 +228,9 @@ impl Connection {
                 .map_err(|_| Error::Invalid)?
                 .into()
         };
-        // Manifest-only files have no Core facts ticket. Bind the H1 leaf
+        // Memory-only runtimes cannot reuse transient facts. Bind the H1 leaf
         // directly, without building an unused Hosted graph or encoding JSON.
-        if self.manifest {
+        if self.host.has_manifest() && !self.durable {
             match self.session.view(&self.spec, &uri) {
                 Err(Error::Missing) => {
                     let _lease = self.temporary_lease(text)?;
@@ -270,8 +245,20 @@ impl Connection {
         if context.configured_target != context.features.target.is_some() {
             return Ok(None);
         }
-        let Some(mut part) = self.read::<Option<Index>>(&uri, text, c, |nav, _| nav)? else {
-            return Ok(None);
+        let Some(mut part) = self.read::<Option<Index>>(id, &uri, c, |nav, _| nav)? else {
+            // A null navigation projection is a recorded syntax failure.
+            return Ok(Some(Arc::new(Index {
+                incomplete: true,
+                filename: file.into(),
+                source: Some(text.clone()),
+                module: module.into(),
+                base: base.into(),
+                features: context.features.clone(),
+                lines: std::iter::once(0)
+                    .chain(text.match_indices('\n').map(|(i, _)| i + 1))
+                    .collect(),
+                ..Index::default()
+            })));
         };
         if part.filename.as_ref() != file
             || part.module != "@"

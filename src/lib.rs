@@ -194,7 +194,7 @@ enum Reuse<'a> {
     Local(Option<&'a Index>),
     Shared(
         &'a core::shared::Connection,
-        &'a hyper_lsp_core::Cancellation,
+        (&'a str, &'a hyper_lsp_core::Cancellation),
         &'a SourceReader<'a>,
     ),
 }
@@ -456,13 +456,13 @@ impl Index {
         }
         let part = match previous {
             Reuse::Local(index) => self.prepare(files, file, module, base, index, &files[file]),
-            Reuse::Shared(source, c, read) => {
+            Reuse::Shared(source, (id, c), read) => {
                 if c.cancelled() {
                     return Err(hyper_lsp_core::Error::Cancelled);
                 }
                 let text = read(file)?;
                 source
-                    .leaf(self, files, (file, &text), module, base, c)?
+                    .leaf(self, files, (file, &text), module, base, (id, c))?
                     .unwrap_or_else(|| self.prepare(files, file, module, base, None, &text))
             }
         };
