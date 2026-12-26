@@ -1,0 +1,114 @@
+use hyper_lsp_core::{editor::*, shared::Runtime, *};
+use hyper_rust_lsp::core::SharedRust;
+use std::sync::Arc;
+const ROOT: &str = "file:///example/";
+const LIB: &str = "file:///example/src/lib.rs";
+const API: &str = "file:///example/src/api.rs";
+fn saved(uri: &str, text: &str) -> Change {
+    Change::Saved {
+        uri: uri.into(),
+        text: text.into(),
+    }
+}
+fn setup(code: &str) -> (Runtime, SharedRust) {
+    let rt = Runtime::new("w", ROOT, Arc::new(Budget::new(8 << 20))).unwrap();
+    let rust = SharedRust::install(&rt, ROOT, "demo", 2 << 20).unwrap();
+    rt.apply(&[
+        saved("file:///example/Cargo.toml", "[package]\nname='demo'"),
+        saved(LIB, code),
+        saved(API, "pub fn add(a:i32,b:i32)->i32 {a+b}"),
+    ])
+    .unwrap();
+    (rt, rust)
+}
+fn doc() -> Option<Document> {
+    Some(Document {
+        uri: LIB.into(),
+        version: 1,
+    })
+}
+fn pos(character: u32) -> Position {
+    Position { line: 1, character }
+}
+#[test]
+fn hover_follows_definition_and_expires() {
+    let (rt, rust) = setup("mod api;\nfn f(){api::add(1,2);}");
+    let (p, h) = rust.connect("a", 65536).unwrap();
+    let e = Editor::new(&h, "a", &|| 1, Some(&p));
+    let c = Cancellation::default();
+    let page = e.run(e.query("h", doc(), Action::Hover(pos(13)), 10), &c);
+    assert_eq!(page.status, Status::Ok);
+    assert!(
+        matches!(&page.items[..],[Entry::Hover{source,signature,..}] if source.document.uri==API && signature.contains("add(a:i32,b:i32)"))
+    );
+    assert_eq!(rust.parses(), 2);
+    rt.apply(&[saved(API, "pub fn renamed(){}")]).unwrap();
+    assert_eq!(e.revalidate(&page, &c), Err(Status::Stale));
+    let changed = e.run(e.query("new", doc(), Action::Hover(pos(13)), 10), &c);
+    assert!(changed.items.is_empty());
+    assert_eq!(rust.parses(), 3);
+}
+#[test]
+fn alias_hover_crosses_crates_but_does_not_choose_unknown_cfg() {
+    let rt = Runtime::new("w", ROOT, Arc::new(Budget::new(8 << 20))).unwrap();
+    let rust = SharedRust::install(&rt, ROOT, "pair_api", 2 << 20).unwrap();
+    macro_rules! file {
+        ($p:literal) => {
+            saved(
+                &format!("{ROOT}{}", $p),
+                include_str!(concat!("../fixtures/pair/", $p)),
+            )
+        };
+    }
+    rt.apply(&[
+        file!("Cargo.toml"),
+        file!("api/Cargo.toml"),
+        file!("api/src/lib.rs"),
+        file!("api/src/model.rs"),
+        file!("app/Cargo.toml"),
+        file!("app/src/main.rs"),
+    ])
+    .unwrap();
+    let (p, h) = rust.connect("a", 65536).unwrap();
+    let e = Editor::new(&h, "a", &|| 1, Some(&p));
+    let c = Cancellation::default();
+    let ask = |line, character| {
+        e.query(
+            "hover",
+            Some(Document {
+                uri: format!("{ROOT}app/src/main.rs"),
+                version: 1,
+            }),
+            Action::Hover(Position { line, character }),
+            10,
+        )
+    };
+    let page = e.run(ask(2, 14), &c);
+    assert_eq!(page.status, Status::Ok);
+    assert!(
+        matches!(&page.items[..],[Entry::Hover{source,declaration,..}] if source.document.uri==format!("{ROOT}api/src/model.rs") && declaration.start.character==11 && declaration.end.character==16)
+    );
+    let unknown = e.run(ask(8, 12), &c);
+    assert_eq!(unknown.status, Status::Partial);
+    assert!(unknown.items.is_empty());
+    c.cancel();
+    assert_eq!(e.run(ask(2, 14), &c).status, Status::Cancelled);
+    assert_eq!(rust.parses(), 3);
+}
+#[test]
+fn signature_tracks_nested_arguments_and_utf16() {
+    let (_, rust) = setup("mod api;\nfn f(){/*😀*/api::add((1,2).0, 3);}");
+    let (p, h) = rust.connect("a", 65536).unwrap();
+    let e = Editor::new(&h, "a", &|| 1, Some(&p));
+    for (i, arg) in [(25, 0), (31, 1)] {
+        let page = e.run(
+            e.query("s", doc(), Action::SignatureHelp(pos(i)), 10),
+            &Cancellation::default(),
+        );
+        assert_eq!(page.status, Status::Ok);
+        assert!(
+            matches!(&page.items[..],[Entry::SignatureHelp{signatures,active_parameter:Some(n),..}] if *n==arg && signatures[0].contains("add(a:i32,b:i32)"))
+        );
+    }
+    assert_eq!(rust.parses(), 2);
+}
