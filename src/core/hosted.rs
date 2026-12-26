@@ -208,7 +208,7 @@ impl Model {
         file.items(&ast.items, module, None)
     }
 }
-fn parse_task(f: impl FnOnce() -> Checked<()> + Send) -> Checked<()> {
+pub(super) fn parse_task(f: impl FnOnce() -> Checked<()> + Send) -> Checked<()> {
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .stack_size(8 * 1024 * 1024)
