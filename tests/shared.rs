@@ -908,3 +908,53 @@ fn library_cfg_does_not_select_binary_branches_or_reparse_main() {
     );
     assert_eq!(shared.parses(), 2);
 }
+
+#[test]
+fn generic_override_requires_the_actual_trait_arguments() {
+    for (arg, ret, expected) in [
+        ("u8", "u8", true),
+        ("V", "V", false),
+        ("u16", "u16", false),
+        ("u8", "u16", false),
+    ] {
+        let (rt, rust, _) = setup();
+        let api = "file:///demo/src/api.rs";
+        let source = format!(
+            "pub mod api; struct S<V>(V); impl<V> api::Read<u8> for S<V> {{
+                fn read(&self, x: {arg}) -> {ret} {{x}}
+            }}"
+        );
+        rt.apply(&[
+            saved(api, "pub trait Read<V> {fn read(&self, x: V) -> V;}"),
+            saved(LIB, &source),
+        ])
+        .unwrap();
+        let (p, h) = rust.connect("a", 65536).unwrap();
+        let view = Hosted::new(&h, "a", &|| 1, Some(&p));
+        let c = Cancellation::default();
+        for (uri, target, kind) in [
+            (LIB, api, RelationKind::Override),
+            (api, LIB, RelationKind::OverriddenBy),
+        ] {
+            let q = view.query(
+                "generic",
+                Document {
+                    uri: uri.into(),
+                    version: 1,
+                },
+                None,
+                10,
+            );
+            let page = view.relations(&q, &c);
+            let matches: Vec<_> = page.items.iter().filter(|edge| edge.kind == kind).collect();
+            assert_eq!(matches.len(), usize::from(expected), "{arg}");
+            if expected {
+                assert_eq!(matches[0].target.document.uri, target);
+                assert_eq!(matches[0].confidence, Confidence::Exact);
+            } else {
+                assert_eq!(page.status, Status::Partial);
+            }
+        }
+        assert_eq!(rust.parses(), 2);
+    }
+}
