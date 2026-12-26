@@ -158,3 +158,77 @@ fn released_cross_crate_facts_reopen_and_recheck_text() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn diagnostics_page_the_authorized_manifest_and_respect_affected_scope() {
+    use hyper_lsp_core::editor::*;
+    let rt = Runtime::new("w", ROOT, Arc::new(Budget::new(8 << 20))).unwrap();
+    let rust = SharedRust::install(&rt, ROOT, "demo", 1 << 20).unwrap();
+    let mut files = inventory();
+    for uri in [MAIN, MODEL] {
+        files.0.insert(uri.into(), "fn bad(){let a = ;}".into());
+    }
+    let (p, h) = rust
+        .bind_with_files(rt.session("a").unwrap(), Arc::new(files), 65536)
+        .unwrap();
+    let editor = Editor::new(&h, "a", &|| 1, Some(&p));
+    let c = Cancellation::default();
+    let query = |s| editor.query("diagnose", None, Action::Diagnostics(s), 1);
+    let mut ticket = Some(query(Scope::Project));
+    let mut found = vec![];
+    while let Some(t) = ticket {
+        let page = editor.run(t, &c);
+        assert_eq!(page.status, Status::Partial);
+        assert!(!page.complete);
+        assert!(page.items.len() <= 1);
+        for item in page.items {
+            let Entry::Diagnostic { location, .. } = item else {
+                panic!()
+            };
+            found.push(location.document.uri);
+        }
+        ticket = page.next;
+    }
+    assert_eq!(found, [MODEL, MAIN]);
+    assert_eq!(rust.parses(), 3);
+    let affected = Scope::Affected(vec![Document {
+        uri: MAIN.into(),
+        version: 1,
+    }]);
+    let page = editor.run(query(affected), &c);
+    assert!(
+        matches!(page.items.as_slice(),[Entry::Diagnostic{location,..}] if location.document.uri==MAIN)
+    );
+    assert!(page.next.is_none());
+    let old = editor.run(query(Scope::Project), &c).next.unwrap();
+    rt.revoke();
+    assert_eq!(editor.run(old, &c).status, Status::Stale);
+}
+
+#[test]
+fn a_late_manifest_failure_discards_even_a_full_diagnostic_page() {
+    use hyper_lsp_core::editor::*;
+    struct Failing;
+    impl WorkspaceFiles for Failing {
+        fn visit(&self, _: &Cancellation, visit: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+            visit(MAIN)?;
+            Err(Error::Denied)
+        }
+        fn read(&self, _: &str) -> Result<Arc<str>> {
+            Ok("fn broken(".into())
+        }
+    }
+    let rt = Runtime::new("w", ROOT, Arc::new(Budget::new(8 << 20))).unwrap();
+    let rust = SharedRust::install(&rt, ROOT, "demo", 1 << 20).unwrap();
+    let (p, h) = rust
+        .bind_with_files(rt.session("a").unwrap(), Arc::new(Failing), 65536)
+        .unwrap();
+    let editor = Editor::new(&h, "a", &|| 1, Some(&p));
+    let page = editor.run(
+        editor.query("d", None, Action::Diagnostics(Scope::Project), 1),
+        &Cancellation::default(),
+    );
+    assert_eq!(rust.parses(), 1);
+    assert_eq!(page.status, Status::Error);
+    assert!(!page.complete && page.items.is_empty() && page.next.is_none());
+}
