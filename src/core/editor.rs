@@ -17,9 +17,14 @@ impl EditorProvider for RustProvider {
             language: "rust".into(),
             major: 1,
             config: serde_json::to_string(&self.target).expect("serializable target"),
-            index_version: 7,
+            index_version: 8,
             operations: if self.shared.is_some() {
-                vec![Kind::Hover, Kind::SignatureHelp]
+                vec![
+                    Kind::Hover,
+                    Kind::SignatureHelp,
+                    Kind::Diagnostics,
+                    Kind::CodeActions,
+                ]
             } else {
                 vec![]
             },
@@ -37,6 +42,77 @@ impl EditorProvider for RustProvider {
         let snap = h.read(&q.session_id, &doc.uri).map_err(|_| Status::Stale)?;
         if doc.version != snap.version || snap.revision != q.revision {
             return Err(Status::Stale);
+        }
+        if matches!(
+            q.action,
+            Action::Diagnostics(Scope::File) | Action::CodeActions { .. }
+        ) {
+            let packet = self
+                .shared
+                .as_ref()
+                .ok_or(Status::Unsupported)?
+                .load(&doc.uri, &snap.text, c)
+                .map_err(super::hosted::facts::status)?;
+            let mut batch = Batch::default();
+            if matches!(q.action, Action::Diagnostics(_)) {
+                batch.partial_reason =
+                    Some("Rust syntax only; type and dependency checks unavailable".into());
+            }
+            if let Some((start, end, repair)) = packet.syntax {
+                let at = |i| position(&snap.text, i).map_err(|_| Status::Error);
+                let range = Range {
+                    start: at(start)?,
+                    end: at(end)?,
+                };
+                let id = format!(
+                    "rust.syntax:{}:{}:{}:{}",
+                    q.revision, doc.uri, doc.version, start
+                );
+                let fix = format!("{id}:semicolon");
+                if let Action::CodeActions {
+                    diagnostic_id,
+                    range: selected,
+                } = &q.action
+                {
+                    if diagnostic_id == &id
+                        && *selected == range
+                        && let Some(i) = repair
+                    {
+                        let pos = at(i)?;
+                        batch.items.push(Entry::CodeAction {
+                            id: fix,
+                            title: "Insert missing semicolon".into(),
+                            edits: vec![Edit {
+                                range: Range {
+                                    start: pos,
+                                    end: pos,
+                                },
+                                expected: String::new(),
+                                insert: ";".into(),
+                            }],
+                        });
+                    }
+                } else {
+                    batch.items.push(Entry::Diagnostic {
+                        id,
+                        location: Location {
+                            document: doc.clone(),
+                            range,
+                        },
+                        severity: Severity::Error,
+                        rule: "rust.syntax".into(),
+                        message: if repair.is_some() {
+                            "Missing semicolon before let"
+                        } else {
+                            "Rust syntax could not be parsed"
+                        }
+                        .into(),
+                        related: vec![],
+                        fix_ids: repair.map(|_| fix).into_iter().collect(),
+                    });
+                }
+            }
+            return Ok(batch);
         }
         let (pos, parameter) = match q.action {
             Action::Hover(pos) => (pos, None),
