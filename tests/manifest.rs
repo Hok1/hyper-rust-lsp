@@ -111,3 +111,19 @@ fn missing_module_and_cancellation_do_not_yield_a_complete_manifest_answer() {
     c.cancel();
     assert_eq!(collect(&p, &h, &q, &c).status, Status::Cancelled);
 }
+
+#[test]
+fn broken_nonresident_module_parses_once_and_stays_partial() {
+    let rt = Runtime::new("w", ROOT, Arc::new(Budget::new(8 << 20))).unwrap();
+    let rust = SharedRust::install(&rt, ROOT, "demo", 1 << 20).unwrap();
+    let mut files = inventory();
+    files.0.insert(MODEL.into(), "pub trait Render {".into());
+    let (p, h) = rust
+        .bind_with_files(rt.session("a").unwrap(), Arc::new(files), 65536)
+        .unwrap();
+    let q:Request=serde_json::from_value(serde_json::json!({"contract":"H1","workspaceId":"w","requestId":"alias","sessionId":"a","revision":h.revision(),"operation":"definition","document":{"uri":MAIN,"version":1},"position":{"line":2,"character":14}})).unwrap();
+    let page = collect(&p, &h, &q, &Cancellation::default());
+    assert_eq!(page.status, Status::Partial);
+    assert!(page.direct(&q).is_none());
+    assert_eq!(rust.parses(), 3);
+}
