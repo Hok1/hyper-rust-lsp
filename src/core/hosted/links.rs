@@ -129,6 +129,12 @@ fn nested_binding(
                 return expected.is_empty() && actual.is_empty();
             };
             *count -= 1;
+            // Each side may include a trailing comma independently, but
+            // only after all required arguments of this constructor.
+            if *count == 0 {
+                expected = expected.strip_prefix(',').unwrap_or(expected).trim_start();
+                actual = actual.strip_prefix(',').unwrap_or(actual).trim_start();
+            }
             let sep = if *count == 0 { '>' } else { ',' };
             let (Some(e), Some(a)) = (expected.strip_prefix(sep), actual.strip_prefix(sep)) else {
                 return false;
