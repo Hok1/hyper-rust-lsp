@@ -154,3 +154,31 @@ fn syntax_diagnostic_never_claims_semantic_coverage() {
         .is_empty()
     );
 }
+
+#[test]
+fn malformed_or_clean_rust_never_gets_an_unverified_edit() {
+    for code in [
+        "fn f(){let a = 1;}",
+        "fn f(){let a = ;}",
+        "fn f(){let x = 1 // keep\nlet y=x;}",
+    ] {
+        let (_rt, rust) = setup(code);
+        let (p, h) = rust.connect("a", 65536).unwrap();
+        let e = Editor::new(&h, "a", &|| 1, Some(&p));
+        let page = e.run(
+            e.query(
+                "d",
+                doc(),
+                Action::Diagnostics(hyper_lsp_core::editor::Scope::File),
+                10,
+            ),
+            &Cancellation::default(),
+        );
+        assert_eq!(page.status, Status::Partial);
+        assert!(!page.complete);
+        assert_eq!(page.items.len(), usize::from(!code.contains("1;}")));
+        for item in page.items {
+            assert!(matches!(item,Entry::Diagnostic{fix_ids,..} if fix_ids.is_empty()));
+        }
+    }
+}
