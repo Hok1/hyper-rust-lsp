@@ -497,12 +497,16 @@ impl Provider {
             })
             .collect();
         let mut result = json!({"contract":"H1","workspaceId":self.workspace,"sessionId":q["sessionId"],"requestId":q["requestId"],"revision":q["revision"],"items":items,"nextCursor":next,"complete":true,"status":"ok"});
-        let covered = index.missing_dependencies
+        let needs_proof = index.missing_dependencies || index.pending_modules;
+        let covered = needs_proof
             && q["operation"] == "definition"
             && !ambiguous
             && std::ptr::eq(self, origin)
-            && matches!(defs.as_slice(),[d] if index.local_binding(file,&files[file],&q["position"],d));
-        if index.incomplete || (index.missing_dependencies && !covered) {
+            && matches!(defs.as_slice(), [d]
+                if index.local_binding(file, &files[file], &q["position"], d)
+                && (!index.pending_modules
+                    || index.independent_function(file, &files[file], &q["position"], d)));
+        if index.incomplete || (needs_proof && !covered) {
             result["status"] = json!("partial");
             result["complete"] = json!(false);
             result["reason"] = json!("missing dependency or invalid source")
@@ -521,7 +525,7 @@ impl Provider {
 
 impl Provider {
     pub fn is_complete(&self) -> bool {
-        !self.index.incomplete && !self.index.missing_dependencies
+        !self.index.incomplete && !self.index.pending_modules && !self.index.missing_dependencies
     }
     pub fn symbol_count(&self) -> usize {
         self.index.definitions().count()

@@ -121,6 +121,7 @@ struct Index {
     isolate_misses: bool,
     relations: Option<Box<Relations>>,
     incomplete: bool,
+    pending_modules: bool,
     #[serde(skip)]
     missing_dependencies: bool,
     #[serde(skip)]
@@ -458,6 +459,7 @@ impl Index {
                 .unwrap_or_else(|| self.prepare(files, file, module, base, None)),
         };
         self.incomplete |= part.incomplete;
+        self.pending_modules |= part.pending_modules;
         self.relations_mut()
             .private
             .extend(part.relations().private.iter().cloned());
@@ -774,6 +776,11 @@ impl Index {
                     };
                     syn::visit::Visit::visit_item_fn(&mut visitor, f);
                     self.add(module, &f.sig.ident, Kind::Function);
+                    if f.attrs.iter().any(|a| a.path().is_ident("cfg_attr")) {
+                        self.relations_mut()
+                            .conditional
+                            .insert(format!("{module}::{}", f.sig.ident));
+                    }
                     if f.attrs.iter().any(|a| a.path().is_ident("cfg")) {
                         self.relations_mut()
                             .conditional
@@ -825,7 +832,7 @@ impl Index {
                         .any(|a| a.path().is_ident("cfg") || a.path().is_ident("cfg_attr"))
                     {
                         self.relations_mut().conditional.insert(sub.clone());
-                        self.incomplete = true;
+                        self.pending_modules = true;
                     }
                     let dir = join(base, &m.ident.to_string());
                     if let Some((_, list)) = &m.content {
@@ -1083,6 +1090,51 @@ impl Index {
             paths.extend(self.resolve(s.path.clone()));
         }
         paths
+    }
+    // Only after local_binding proved a unique resolution. Require a direct
+    // file-level function or a single unconditional import from its parent.
+    fn independent_function(&self, file: &str, text: &str, pos: &Value, d: &Symbol) -> bool {
+        let part = &self.parts[file];
+        if !part.configured_target
+            || part.pending_modules
+            || d.file.as_ref() != file
+            || d.kind != Kind::Function
+            || self.relations().conditional.contains(&d.path)
+        {
+            return false;
+        }
+        let Some((owner, name)) = d.path.rsplit_once("::") else {
+            return false;
+        };
+        if owner != part.module {
+            return false;
+        }
+        let Some(offset) = self.offset_at(file, text, pos) else {
+            return false;
+        };
+        let Some((row, path)) = part.refs.at(offset).next() else {
+            return false;
+        };
+        if row.kind != Kind::Reference
+            || text.get(row.start as usize..row.end as usize) != Some(name)
+        {
+            return false;
+        }
+        if path == d.path {
+            return true;
+        }
+        let Some((scope, ident)) = path.rsplit_once("::") else {
+            return false;
+        };
+        if ident != name
+            || scope.rsplit_once("::").map(|p| p.0) != Some(owner)
+            || part.relations().aliases.contains_key(path)
+        {
+            return false;
+        }
+        let mut imports = part.relations().globs.iter().filter(|(m, ..)| m == scope);
+        matches!(imports.next(), Some((_, prefix, _, false)) if prefix.strip_suffix("::")==Some(owner))
+            && imports.next().is_none()
     }
     // Only a closed, unbranched local binding can be independent of missing crates.
     // Never apply this proof to enumerations, failed lookups or damaged source.

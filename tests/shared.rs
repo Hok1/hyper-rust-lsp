@@ -757,6 +757,12 @@ fn unrelated_unknown_modules_do_not_hide_proven_parent_function() {
         }
     );
     for guarded in [
+        code.replace("fn task(){}", "fn task(){} #[cfg(other)] fn task(){}"),
+        code.replace(
+            "use super::*;",
+            "use super::*; #[cfg(other)] pub use crate::optional::*;",
+        ),
+        code.replace("#[cfg(windows)]", "#[cfg(other)]"),
         code.replace("use super::*;", "#[cfg(other)] use super::*;"),
         code.replace("use super::*;", "use super::*; use unknown::*;"),
         code.replace("#[cfg(windows)]", "#[cfg_attr(other, cfg(unix))]"),
