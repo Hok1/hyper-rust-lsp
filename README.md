@@ -39,7 +39,7 @@ $q.document.uri = ([uri](Resolve-Path fixtures/pair/app/src/main.rs).Path).Absol
 
 ### 嵌入入口
 
-当前锁定 Core editor.v1 a66bcd7d。Q68–70 使用同一 RustProvider 的 [Hosted 结构和关系接口](docs/hosted-rust.md)，包括离线源码准备、预算与回退说明。
+当前锁定 Core editor.v1 85f05885。Q68–70 使用同一 RustProvider 的 [Hosted 结构和关系接口](docs/hosted-rust.md)，包括离线源码准备、预算与回退说明。
 
 优先用 core::SharedRust::install 或 install_with_targets 注册到宿主 Runtime，随后用 bind 借用已授权的 Session。旧入口保持兼容。宿主已核实唯一目标配置时可用 `core::create_provider_with_targets`。未知、多目标或来源不可信时请使用默认入口。
 
