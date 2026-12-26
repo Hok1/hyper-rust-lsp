@@ -288,7 +288,14 @@ impl Spacing {
     }
 }
 impl Packet {
-    pub(in crate::core) fn call(&self, offset: usize) -> Option<(usize, usize, bool)> {
+    pub(in crate::core) fn opening(&self, name: usize) -> Option<usize> {
+        self.calls
+            .iter()
+            .find(|call| call.name == Some(name))?
+            .open
+            .checked_sub(1)
+    }
+    pub(in crate::core) fn call(&self, offset: usize) -> Option<(usize, usize, bool, usize)> {
         let call = self
             .calls
             .iter()
@@ -298,6 +305,7 @@ impl Packet {
             call.name?,
             call.commas.partition_point(|end| *end <= offset),
             call.method,
+            call.open.checked_sub(1)?,
         ))
     }
 }

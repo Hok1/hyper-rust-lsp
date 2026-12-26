@@ -342,6 +342,8 @@ fn cross_module_generic_call_displays_only_explicit_type_arguments() {
             Status::Ok,
         ),
         ("::<Vec<u8>, _>", None, Status::Partial),
+        ("::<Vec<_>, u16>", None, Status::Partial),
+        ("::<generated!(), u16>", None, Status::Partial),
         ("::<u8>", None, Status::Partial),
         ("", None, Status::Ok),
     ] {

@@ -77,7 +77,7 @@ Core 宿主调用 `hyper_rust_lsp::core::create_provider(host, root)`，传入 `
 
 ### editor.v1
 
-宿主持有 SharedRust::connect 或 bind 的 Provider 和 Handle，通过 Core Editor::new 与 Editor::run 提交请求。Hover 和 SignatureHelp 只使用 H1 唯一精确目标，按 URI 和声明选区读取同一版本的签名。参数提示按已解析调用中的顶层分隔符计算。未知 cfg、竞争或未闭合调用不猜签名。宿主展示前检查代次和 revalidate。独立 H1 和 stdio 保留原接口。见 [编辑查询回归](tests/editor.rs)。
+宿主持有 SharedRust::connect 或 bind 的 Provider 和 Handle，通过 Core Editor::new 与 Editor::run 提交请求。Hover 和 SignatureHelp 只使用 H1 唯一精确目标，按 URI 和声明选区读取同一版本的签名。参数提示按已解析调用中的顶层分隔符计算。显式泛型调用在原签名后显示类型形参与调用点实参的对应关系。占位符、宏类型、生命周期或常量泛型无法完整对应时保留声明并标记 Partial，不推断实际类型。未知 cfg、竞争或未闭合调用不猜签名。宿主展示前检查代次和 revalidate。独立 H1 和 stdio 保留原接口。见 [编辑查询回归](tests/editor.rs)。
 
 内置 default 格式化仅调整赋值和调用实参分隔符的水平空白。保留宏体、字符串、换行、尾逗号与选区外文本，不启动 rustfmt。
 

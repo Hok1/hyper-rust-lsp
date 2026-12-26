@@ -93,12 +93,12 @@ impl EditorProvider for RustProvider {
                     .ok_or(Status::Unsupported)?
                     .load(&q.session_id, &doc.uri, &snap.text, c)
                     .map_err(super::hosted::facts::status)?;
-                let Some((offset, n, method)) = packet.call(i) else {
+                let Some((offset, n, method, open)) = packet.call(i) else {
                     return gap("no proven Rust call at cursor");
                 };
                 (
                     position(&snap.text, offset).map_err(|_| Status::Error)?,
-                    Some((n, method)),
+                    Some((n, method, open)),
                 )
             }
             _ => return Err(Status::Unsupported),
@@ -148,13 +148,52 @@ impl EditorProvider for RustProvider {
             .ok_or(Status::Unsupported)?
             .load(&q.session_id, &hit.uri, &target.text, c)
             .map_err(super::hosted::facts::status)?;
+        let declaration = word(&snap.text, pos)?;
+        let name_end = byte_offset(&snap.text, declaration.end).map_err(|_| Status::Error)?;
+        let explicit = if snap.text[name_end..].trim_start().starts_with("::") {
+            let name = byte_offset(&snap.text, declaration.start).map_err(|_| Status::Error)?;
+            let open = if let Some((_, _, open)) = parameter {
+                Some(open)
+            } else if doc.uri == hit.uri {
+                packet.opening(name)
+            } else {
+                self.shared
+                    .as_ref()
+                    .ok_or(Status::Unsupported)?
+                    .load(&q.session_id, &doc.uri, &snap.text, c)
+                    .map_err(super::hosted::facts::status)?
+                    .opening(name)
+            };
+            open.and_then(|end| snap.text.get(name_end..end))
+        } else {
+            None
+        };
         let Some(row) = packet.declarations().find(|r| r.selection == hit.range) else {
             return gap("declaration not available");
         };
-        let Some(signature) = row.signature else {
+        let Some(mut signature) = row.signature else {
             return gap("signature not available");
         };
-        if let Some((n, method)) = parameter {
+        let mut partial_reason = None;
+        if let Some(arguments) = explicit {
+            // Parse just the two spans on the isolated syn worker. Explicit
+            // arguments describe source spelling, never inferred types.
+            let mut note = None;
+            super::hosted::parse_task(|| {
+                if c.cancelled() {
+                    return Err(Status::Cancelled);
+                }
+                note = explicit_bindings(&signature, arguments);
+                Ok(())
+            })?;
+            if let Some(note) = note {
+                signature.push_str(&note)
+            } else {
+                partial_reason =
+                    Some("Rust type arguments are not fully explicit or supported".into());
+            }
+        }
+        if let Some((n, method, _)) = parameter {
             let Some(params) = row.parameter_types else {
                 return gap("not a callable declaration");
             };
@@ -162,6 +201,7 @@ impl EditorProvider for RustProvider {
             let receiver = usize::from(method);
             let active_parameter = n.checked_add(receiver).filter(|i| *i < params.len());
             return Ok(Batch {
+                partial_reason,
                 items: vec![Entry::SignatureHelp {
                     signatures: vec![signature],
                     active_signature: 0,
@@ -170,8 +210,8 @@ impl EditorProvider for RustProvider {
                 ..Default::default()
             });
         }
-        let declaration = word(&snap.text, pos)?;
         Ok(Batch {
+            partial_reason,
             items: vec![Entry::Hover {
                 declaration,
                 signature,
@@ -187,6 +227,47 @@ impl EditorProvider for RustProvider {
             ..Default::default()
         })
     }
+}
+fn explicit_bindings(signature: &str, arguments: &str) -> Option<String> {
+    use syn::{spanned::Spanned, visit::Visit};
+    struct Unknown(bool);
+    impl<'ast> Visit<'ast> for Unknown {
+        fn visit_type_infer(&mut self, _: &syn::TypeInfer) {
+            self.0 = true
+        }
+        fn visit_macro(&mut self, _: &syn::Macro) {
+            self.0 = true
+        }
+        fn visit_type_impl_trait(&mut self, _: &syn::TypeImplTrait) {
+            self.0 = true
+        }
+        fn visit_expr_infer(&mut self, _: &syn::ExprInfer) {
+            self.0 = true
+        }
+    }
+    let function = syn::parse_str::<syn::ItemFn>(&format!("{signature} {{}}")).ok()?;
+    let parsed = syn::parse_str::<syn::AngleBracketedGenericArguments>(arguments).ok()?;
+    let params = &function.sig.generics.params;
+    if parsed.colon2_token.is_none() || params.is_empty() || params.len() != parsed.args.len() {
+        return None;
+    }
+    let mut bindings = Vec::new();
+    for (param, arg) in params.iter().zip(&parsed.args) {
+        let (syn::GenericParam::Type(param), syn::GenericArgument::Type(ty)) = (param, arg) else {
+            return None;
+        };
+        if !param.attrs.is_empty() {
+            return None;
+        }
+        let mut unknown = Unknown(false);
+        unknown.visit_type(ty);
+        if unknown.0 {
+            return None;
+        }
+        let source = arguments.get(ty.span().byte_range())?;
+        bindings.push(format!("{} = {source}", param.ident));
+    }
+    Some(format!(" [{}]", bindings.join(", ")))
 }
 fn word(text: &str, pos: Position) -> Outcome<Range> {
     let i = byte_offset(text, pos).map_err(|_| Status::Error)?;
