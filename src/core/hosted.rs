@@ -11,8 +11,6 @@ use std::{
 use syn::{Item, Signature, spanned::Spanned};
 
 type Checked<T> = Result<T, Status>;
-const MAX_ROWS: usize = 2048;
-const MAX_INPUT: usize = 1024 * 1024;
 fn check(c: &Cancellation) -> Checked<()> {
     if c.cancelled() {
         Err(Status::Cancelled)
@@ -87,7 +85,7 @@ impl RustProvider {
             .map_err(|_| Status::Error)?
             .as_ref()
             .filter(|b| b.workspace == h.workspace)
-            .map(|b| b.capacity.min(MAX_INPUT))
+            .map(|b| b.capacity)
             .ok_or(Status::Stale)
     }
 }
@@ -139,7 +137,7 @@ impl HostedProvider for RustProvider {
                     .load(&s.document.uri, &snap.text, c)
                     .map_err(facts::status)?,
                 &s.document,
-            )?;
+            );
         } else {
             parse_task(|| model.parse(s, &s.document, &snap.text, "crate", c))?;
         }
@@ -274,9 +272,6 @@ impl<'a> File<'a> {
         sig: Option<&Signature>,
     ) -> Checked<String> {
         check(self.cancel)?;
-        if self.model.rows.len() >= MAX_ROWS || header.len() > 8192 {
-            return Err(Status::BudgetExceeded);
-        }
         let normalized = header
             .parse::<proc_macro2::TokenStream>()
             .map(|t| t.to_string())

@@ -46,7 +46,7 @@ impl SharedRust {
         let workspace = rt.scope().to_owned();
         let spec = Analysis {
             provider: "rust".into(),
-            version: 5,
+            version: 6,
             config: serde_json::json!([workspace, root, library, target]).to_string(),
         };
         let parses = Arc::new(AtomicUsize::new(0));

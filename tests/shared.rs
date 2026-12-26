@@ -561,10 +561,9 @@ fn oversized_hosted_signature_does_not_drop_h1_navigation() {
     assert_eq!(page.items[0].name, "go");
     let generation = || h.revision();
     let v = Hosted::new(&h, "a", &generation, Some(&p));
-    assert_eq!(
-        v.structure(&v.query("large", doc(1), None, 10), &c).status,
-        Status::BudgetExceeded
-    );
+    let result = v.structure(&v.query("large", doc(1), None, 10), &c);
+    assert_eq!(result.status, Status::Ok);
+    assert!(result.items[0].signature.as_ref().unwrap().len() > 8192);
     assert_eq!(rust.parses(), 1);
 }
 
@@ -791,4 +790,41 @@ fn unrelated_unknown_modules_do_not_hide_proven_parent_function() {
     let (r, page) = definition(&p, &h, child, 2, 10);
     assert_eq!(page.status, Status::Partial);
     assert!(page.direct(&r).is_none());
+}
+
+#[test]
+fn reachable_crate_tail_relation_survives_large_inventory() {
+    let (rt, rust, budget) = setup();
+    let mut root = String::from("struct S; impl tail::Draw for S {fn draw(&self){}}\n");
+    let mut files = Vec::new();
+    for i in 0..254 {
+        root.push_str(&format!("mod m{i};\n"));
+        files.push(saved(
+            &format!("{ROOT}src/m{i}.rs"),
+            "pub struct Unrelated; struct A; struct B; struct C; struct D; struct E; struct F; struct G;",
+        ));
+    }
+    let tail = "file:///demo/src/tail.rs";
+    root.push_str("mod tail;");
+    files.push(saved(tail, "pub trait Draw {fn draw(&self);}"));
+    files.push(saved(LIB, &root));
+    rt.apply(&files).unwrap();
+    let (p, h) = rust.connect("a", 1 << 20).unwrap();
+    let generation = || h.revision();
+    let v = Hosted::new(&h, "a", &generation, Some(&p));
+    let c = Cancellation::default();
+    let t = Instant::now();
+    let page = v.relations(&v.query("large", doc(1), None, 10), &c);
+    eprintln!(
+        "257 files {:?} status {:?} parses {} peak {}",
+        t.elapsed(),
+        page.status,
+        rust.parses(),
+        budget.peak()
+    );
+    assert_eq!(page.status, Status::Ok);
+    assert_eq!(page.items.len(), 2);
+    assert_eq!(page.items[1].target.document.uri, tail);
+    assert_eq!(page.items[1].kind, RelationKind::Override);
+    assert_eq!(rust.parses(), 256);
 }
