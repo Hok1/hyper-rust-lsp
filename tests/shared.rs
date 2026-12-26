@@ -719,3 +719,58 @@ fn unknown_cfg_module_is_not_certain() {
             .all(|d| d.confidence == Confidence::Inferred)
     );
 }
+
+#[test]
+fn unrelated_unknown_modules_do_not_hide_proven_parent_function() {
+    let (rt, _, _) = setup();
+    let target = TrustedLibraryTarget {
+        source: "fixture".into(),
+        package: "demo".into(),
+        library: "demo".into(),
+        triple: "x86_64-pc-windows-msvc".into(),
+        target_os: "windows".into(),
+        windows: true,
+        test: true,
+        features: None,
+    };
+    let rust = SharedRust::install_with_targets(&rt, ROOT, "demo", 2 << 20, &[target]).unwrap();
+    let child = "file:///demo/src/child.rs";
+    let optional = "file:///demo/src/optional.rs";
+    let root = "#[cfg(custom)] mod optional;\n#[cfg(all(windows, feature=\"extra\"))] mod extra {}\nmod child;";
+    let code = "#[cfg(windows)] fn task(){}\n#[cfg(all(test,windows))] mod tests {use super::*;\nfn run(){task();}}";
+    rt.apply(&[
+        saved(LIB, root),
+        saved(child, code),
+        saved(optional, "fn task(){}"),
+    ])
+    .unwrap();
+    let (p, h) = rust.connect("a", 65536).unwrap();
+    let (r, page) = definition(&p, &h, child, 2, 10);
+    let d = page.direct(&r).unwrap();
+    assert_eq!(d.uri, child);
+    assert_eq!(
+        d.range.start,
+        Position {
+            line: 0,
+            character: 19
+        }
+    );
+    rt.apply(&[saved(
+        LIB,
+        &root.replace("mod child;", "#[cfg(other)] mod child;"),
+    )])
+    .unwrap();
+    let (r, page) = definition(&p, &h, child, 2, 10);
+    assert_eq!(page.status, Status::Partial);
+    assert!(page.direct(&r).is_none());
+    rt.apply(&[
+        saved(LIB, root),
+        Change::Deleted {
+            uri: optional.into(),
+        },
+    ])
+    .unwrap();
+    let (r, page) = definition(&p, &h, child, 2, 10);
+    assert_eq!(page.status, Status::Partial);
+    assert!(page.direct(&r).is_none());
+}
