@@ -286,4 +286,5 @@ impl LanguageProvider for RustProvider {
         }
     }
 }
+mod editor;
 mod hosted;

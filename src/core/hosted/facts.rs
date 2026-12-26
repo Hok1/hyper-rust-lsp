@@ -9,6 +9,7 @@ use syn::visit::Visit;
 pub(in crate::core) struct Packet {
     pub(super) children: Option<Vec<String>>,
     rows: Vec<Row>,
+    calls: Vec<Call>,
     graph: links::Graph,
     gap: bool,
 }
@@ -27,7 +28,7 @@ struct DeclarationWire {
     parameter_types: Option<Vec<Option<String>>>,
     return_type: Option<String>,
 }
-pub(super) fn status(e: Error) -> Status {
+pub(in crate::core) fn status(e: Error) -> Status {
     match e {
         Error::Cancelled => Status::Cancelled,
         Error::BudgetExceeded => Status::BudgetExceeded,
@@ -94,9 +95,11 @@ pub(in crate::core) fn extract(
             ..Default::default()
         };
         let mut hosted_overflow = false;
+        let mut calls = Calls::default();
         let mut leaf = None;
         let mut children = None;
         if let Some(ast) = ast {
+            calls.visit_file(&ast);
             let stem = file.strip_suffix(".rs").unwrap();
             let base = match stem {
                 "src/main" | "src/lib" => "src",
@@ -138,6 +141,7 @@ pub(in crate::core) fn extract(
         }
         check(c)?;
         let packet = Packet {
+            calls: calls.0,
             children,
             rows: model.rows.into_iter().map(Row).collect(),
             graph: model.graph.unwrap(),
@@ -163,4 +167,68 @@ pub(in crate::core) fn extract(
         _ => Error::Unavailable,
     })?;
     Ok(output)
+}
+impl Packet {
+    pub(in crate::core) fn declarations(self) -> impl Iterator<Item = Declaration> {
+        self.rows.into_iter().map(|row| row.0)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Call {
+    method: bool,
+    name: Option<usize>,
+    open: usize,
+    close: usize,
+    commas: Vec<usize>,
+}
+#[derive(Default)]
+struct Calls(Vec<Call>);
+impl Calls {
+    fn record(
+        &mut self,
+        method: bool,
+        name: Option<&syn::Ident>,
+        paren: &syn::token::Paren,
+        args: &syn::punctuated::Punctuated<syn::Expr, syn::Token![,]>,
+    ) {
+        self.0.push(Call {
+            method,
+            name: name.map(|id| id.span().byte_range().start),
+            open: paren.span.open().byte_range().end,
+            close: paren.span.close().byte_range().start,
+            commas: args
+                .pairs()
+                .filter_map(|p| p.punct().map(|t| t.span.byte_range().end))
+                .collect(),
+        });
+    }
+}
+impl<'a> Visit<'a> for Calls {
+    fn visit_expr_call(&mut self, e: &'a syn::ExprCall) {
+        let name = match e.func.as_ref() {
+            syn::Expr::Path(p) => p.path.segments.last().map(|s| &s.ident),
+            _ => None,
+        };
+        self.record(false, name, &e.paren_token, &e.args);
+        syn::visit::visit_expr_call(self, e);
+    }
+    fn visit_expr_method_call(&mut self, e: &'a syn::ExprMethodCall) {
+        self.record(true, Some(&e.method), &e.paren_token, &e.args);
+        syn::visit::visit_expr_method_call(self, e);
+    }
+}
+impl Packet {
+    pub(in crate::core) fn call(&self, offset: usize) -> Option<(usize, usize, bool)> {
+        let call = self
+            .calls
+            .iter()
+            .rev()
+            .find(|x| x.open <= offset && offset <= x.close)?;
+        Some((
+            call.name?,
+            call.commas.partition_point(|end| *end <= offset),
+            call.method,
+        ))
+    }
 }

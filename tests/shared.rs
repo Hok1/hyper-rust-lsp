@@ -828,3 +828,52 @@ fn reachable_crate_tail_relation_survives_large_inventory() {
     assert_eq!(page.items[1].kind, RelationKind::Override);
     assert_eq!(rust.parses(), 256);
 }
+#[test]
+fn every_reachable_implementation_and_reference_across_pages() {
+    let (rt, rust, _) = setup();
+    let mut src = String::from("pub trait Work {}\n");
+    let mut files = Vec::new();
+    for i in 0..255 {
+        src.push_str(&format!("mod m{i};\n"));
+        files.push(saved(
+            &format!("{ROOT}src/m{i}.rs"),
+            "struct S; impl crate::Work for S {}",
+        ));
+    }
+    files.push(saved(LIB, &src));
+    files.push(saved(
+        "file:///demo/src/orphan.rs",
+        "struct Other; impl crate::Work for Other {}",
+    ));
+    rt.apply(&files).unwrap();
+    let (p, h) = rust.connect("a", 1 << 20).unwrap();
+    let c = Cancellation::default();
+    for op in ["implementation", "references"] {
+        let mut req:Request=serde_json::from_value(serde_json::json!({"contract":"H1","workspaceId":"W","requestId":"all","sessionId":"a","revision":h.revision(),"operation":op,"document":doc(1),"position":{"line":0,"character":11},"limit":100,"includeDeclaration":false})).unwrap();
+        let mut seen = std::collections::BTreeSet::new();
+        let t = Instant::now();
+        loop {
+            let page = collect(&p, &h, &req, &c);
+            assert_eq!(page.status, Status::Ok);
+            for item in page.items {
+                assert!(seen.insert(item.uri));
+            }
+            req.cursor = page.next_cursor;
+            if req.cursor.is_none() {
+                assert!(page.complete);
+                break;
+            }
+        }
+        eprintln!(
+            "{op} {} hits {:?} parses {}",
+            seen.len(),
+            t.elapsed(),
+            rust.parses()
+        );
+        assert_eq!(
+            seen,
+            (0..255).map(|i| format!("{ROOT}src/m{i}.rs")).collect()
+        );
+    }
+    assert_eq!(rust.parses(), 256);
+}
