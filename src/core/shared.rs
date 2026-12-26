@@ -83,7 +83,7 @@ impl SharedRust {
         let workspace = rt.scope().to_owned();
         let spec = Analysis {
             provider: "rust".into(),
-            version: 12,
+            version: 13,
             config: if target.is_some() {
                 serde_json::json!([workspace, root, library, target, "neutral-main-v1"])
             } else {
@@ -189,20 +189,14 @@ impl Connection {
         self.read::<Option<hosted::facts::Spacing>>(id, uri, c, |_, hosted| hosted)?
             .ok_or(Error::BudgetExceeded)
     }
-    pub(super) fn syntax(
+    pub(super) fn diagnostics(
         &self,
         id: &str,
         uri: &str,
         c: &Cancellation,
-    ) -> Result<Option<(usize, usize, Option<usize>)>> {
-        #[derive(serde::Deserialize)]
-        struct Syntax {
-            syntax: Option<(usize, usize, Option<usize>)>,
-        }
-        let packet = self
-            .read::<Option<Syntax>>(id, uri, c, |_, hosted| hosted)?
-            .ok_or(Error::BudgetExceeded)?;
-        Ok(packet.syntax)
+    ) -> Result<hosted::facts::Diagnostics> {
+        self.read::<Option<hosted::facts::Diagnostics>>(id, uri, c, |_, hosted| hosted)?
+            .ok_or(Error::BudgetExceeded)
     }
     pub(super) fn load(&self, id: &str, uri: &str, text: &str, c: &Cancellation) -> Result<Packet> {
         self.read::<Option<Packet>>(id, uri, c, |_, hosted| hosted)?

@@ -232,3 +232,42 @@ fn a_late_manifest_failure_discards_even_a_full_diagnostic_page() {
     assert_eq!(page.status, Status::Error);
     assert!(!page.complete && page.items.is_empty() && page.next.is_none());
 }
+
+#[test]
+fn project_diagnostics_resume_inside_file_and_continue_to_next_document() {
+    use hyper_lsp_core::editor::*;
+    let rt = Runtime::new("w", ROOT, Arc::new(Budget::new(8 << 20))).unwrap();
+    let rust = SharedRust::install(&rt, ROOT, "demo", 1 << 20).unwrap();
+    let mut files = inventory();
+    files.0.insert(
+        MODEL.into(),
+        "fn one(){1}\nfn two(){false}\nfn three(){return 3;}".into(),
+    );
+    files.0.insert(MAIN.into(), "fn four(){'x'}".into());
+    let (p, h) = rust
+        .bind_with_files(rt.session("a").unwrap(), Arc::new(files), 65536)
+        .unwrap();
+    let editor = Editor::new(&h, "a", &|| 1, Some(&p));
+    let mut ticket = Some(editor.query("d", None, Action::Diagnostics(Scope::Project), 2));
+    let mut found = vec![];
+    while let Some(t) = ticket {
+        let page = editor.run(t, &Cancellation::default());
+        assert_eq!(page.status, Status::Partial);
+        for issue in page.items {
+            let Entry::Diagnostic { location, .. } = issue else {
+                panic!()
+            };
+            found.push((location.document.uri, location.range.start.line));
+        }
+        ticket = page.next;
+    }
+    assert_eq!(
+        found,
+        [
+            (MODEL.into(), 0),
+            (MODEL.into(), 1),
+            (MODEL.into(), 2),
+            (MAIN.into(), 0)
+        ]
+    );
+}

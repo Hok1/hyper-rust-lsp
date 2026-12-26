@@ -394,3 +394,66 @@ fn cross_module_generic_call_displays_only_explicit_type_arguments() {
         }
     }
 }
+
+#[test]
+fn return_shape_diagnostics_page_without_guessing_types() {
+    let code = "fn a(){/*😀*/ true}\r\nfn b()->(i32,i32){(1,2,3)}\r\nfn c()->(){return 42;}\r\nfn d()->(i32,){return;}";
+    let (_rt, rust) = setup(code);
+    let (p, h) = rust.connect("a", 65536).unwrap();
+    let e = Editor::new(&h, "a", &|| 1, Some(&p));
+    for scope in [Scope::File, Scope::Affected(vec![doc().unwrap()])] {
+        let file = matches!(scope, Scope::File);
+        let mut ticket = Some(e.query(
+            "return",
+            if file { doc() } else { None },
+            Action::Diagnostics(scope),
+            2,
+        ));
+        let mut ranges = vec![];
+        while let Some(t) = ticket {
+            let page = e.run(t, &Cancellation::default());
+            assert_eq!(page.status, Status::Partial);
+            assert!(!page.complete);
+            for item in page.items {
+                let Entry::Diagnostic {
+                    rule,
+                    location,
+                    fix_ids,
+                    ..
+                } = item
+                else {
+                    panic!()
+                };
+                assert_eq!(rule, "rust.return-shape");
+                assert!(fix_ids.is_empty());
+                ranges.push(location.range);
+            }
+            ticket = page.next;
+        }
+        assert_eq!(ranges.len(), 4);
+        for (r, expected) in ranges.iter().zip(["true", "(1,2,3)", "42", "return"]) {
+            assert_eq!(
+                &code[byte_offset(code, r.start).unwrap()..byte_offset(code, r.end).unwrap()],
+                expected
+            );
+        }
+    }
+    assert_eq!(rust.parses(), 1);
+}
+
+#[test]
+fn return_shape_ignores_unproven_and_valid_bodies() {
+    let code = "fn good(){42;} fn pair()->(u8,u8){(1,2)} fn f()->Alias{1}
+ #[cfg(unknown)] fn conditional(){1} fn expansion(){other!()}
+ fn nested(){let _=||{return true;};} fn diverges()->(i32,){loop{}}
+ fn argument(){call(42)} fn attrs(){#[cfg(other)] return true;}";
+    let (_rt, rust) = setup(code);
+    let (p, h) = rust.connect("a", 65536).unwrap();
+    let e = Editor::new(&h, "a", &|| 1, Some(&p));
+    let page = e.run(
+        e.query("clean", doc(), Action::Diagnostics(Scope::File), 1),
+        &Cancellation::default(),
+    );
+    assert_eq!(page.status, Status::Partial);
+    assert!(page.items.is_empty());
+}

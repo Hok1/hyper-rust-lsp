@@ -17,7 +17,7 @@ impl EditorProvider for RustProvider {
             language: "rust".into(),
             major: 1,
             config: serde_json::to_string(&self.target).expect("serializable target"),
-            index_version: 12,
+            index_version: 13,
             operations: if self.shared.is_some() {
                 vec![
                     Kind::Completion,
@@ -75,13 +75,19 @@ impl EditorProvider for RustProvider {
             q.action,
             Action::Diagnostics(Scope::File) | Action::CodeActions { .. }
         ) {
-            let syntax = self
+            let facts = self
                 .shared
                 .as_ref()
                 .ok_or(Status::Unsupported)?
-                .syntax(&q.session_id, &doc.uri, c)
+                .diagnostics(&q.session_id, &doc.uri, c)
                 .map_err(super::hosted::facts::status)?;
-            return syntax_batch(q, doc, &snap.text, syntax);
+            let skip = q
+                .cursor
+                .as_deref()
+                .unwrap_or("0")
+                .parse()
+                .map_err(|_| Status::Stale)?;
+            return diagnostic_batch(q, doc, &snap.text, facts, skip, q.limit);
         }
         let (pos, parameter) = match q.action {
             Action::Completion { position, .. } | Action::Hover(position) => (position, None),
@@ -484,18 +490,67 @@ fn format_spacing(
     })
 }
 
-fn syntax_batch(
+const LOCAL_CHECKS: &str =
+    "Rust syntax and direct unit/tuple returns only; other types and dependencies unchecked";
+fn diagnostic_batch(
     q: &Query,
     doc: &Document,
     text: &str,
-    syntax: Option<(usize, usize, Option<usize>)>,
+    facts: super::hosted::facts::Diagnostics,
+    skip: usize,
+    limit: usize,
 ) -> Outcome<Batch> {
     let mut batch = Batch::default();
     if matches!(q.action, Action::Diagnostics(_)) {
-        batch.partial_reason =
-            Some("Rust syntax only; type and dependency checks unavailable".into());
+        batch.partial_reason = Some(LOCAL_CHECKS.into());
     }
-    if let Some((start, end, repair)) = syntax {
+    if matches!(q.action, Action::Diagnostics(_)) && !facts.returns.is_empty() {
+        if skip >= facts.returns.len() {
+            return Err(Status::Stale);
+        }
+        let shape = |n: usize| {
+            if n == 0 {
+                "()".to_string()
+            } else {
+                format!("a tuple of length {n}")
+            }
+        };
+        for problem in facts.returns.iter().skip(skip).take(limit) {
+            let at = |i| position(text, i).map_err(|_| Status::Error);
+            let range = Range {
+                start: at(problem.span.start)?,
+                end: at(problem.span.end)?,
+            };
+            let actual = problem
+                .actual
+                .map(shape)
+                .unwrap_or_else(|| "a literal".to_string());
+            batch.items.push(Entry::Diagnostic {
+                id: format!(
+                    "rust.return-shape:{}:{}:{}:{}",
+                    q.revision, doc.uri, doc.version, problem.span.start
+                ),
+                location: Location {
+                    document: doc.clone(),
+                    range,
+                },
+                severity: Severity::Error,
+                rule: "rust.return-shape".into(),
+                message: format!("Expected {} but returned {actual}", shape(problem.expected)),
+                related: vec![],
+                fix_ids: vec![],
+            });
+        }
+        let next = skip + batch.items.len();
+        if next < facts.returns.len() {
+            batch.next_cursor = Some(next.to_string())
+        }
+        return Ok(batch);
+    }
+    if skip != 0 {
+        return Err(Status::Stale);
+    }
+    if let Some((start, end, repair)) = facts.syntax {
         let at = |i| position(text, i).map_err(|_| Status::Error);
         let range = Range {
             start: at(start)?,
@@ -564,15 +619,17 @@ impl RustProvider {
         use super::hosted::facts::status;
         use hyper_lsp_core::Error;
         let shared = self.shared.as_ref().ok_or(Status::Unsupported)?;
-        let skip = q
+        let (file, row) = q
             .cursor
             .as_deref()
-            .unwrap_or("0")
-            .parse::<usize>()
-            .map_err(|_| Status::Stale)?;
+            .unwrap_or("0:0")
+            .split_once(':')
+            .ok_or(Status::Stale)?;
+        let skip = file.parse::<usize>().map_err(|_| Status::Stale)?;
+        let offset = row.parse::<usize>().map_err(|_| Status::Stale)?;
         let mut seen = 0;
         let mut out = Batch {
-            partial_reason: Some("Rust syntax only; type and dependency checks unavailable".into()),
+            partial_reason: Some(LOCAL_CHECKS.into()),
             ..Default::default()
         };
         // The editor pins the revision and affected order. Finish manifest
@@ -592,7 +649,7 @@ impl RustProvider {
                 return Ok(());
             }
             if out.items.len() == q.limit {
-                out.next_cursor.get_or_insert_with(|| seen.to_string());
+                out.next_cursor.get_or_insert_with(|| format!("{seen}:0"));
                 return Ok(());
             }
             seen += 1;
@@ -600,16 +657,25 @@ impl RustProvider {
             if snap.revision != q.revision || version.is_some_and(|v| v != snap.version) {
                 return Err(Error::Stale);
             }
-            let syntax = shared.syntax(&q.session_id, uri, c)?;
+            let facts = shared.diagnostics(&q.session_id, uri, c)?;
             let doc = Document {
                 uri: uri.into(),
                 version: snap.version,
             };
-            out.items.extend(
-                syntax_batch(q, &doc, &snap.text, syntax)
-                    .map_err(|_| Error::Invalid)?
-                    .items,
-            );
+            let current = seen - 1;
+            let batch = diagnostic_batch(
+                q,
+                &doc,
+                &snap.text,
+                facts,
+                if current == skip { offset } else { 0 },
+                q.limit - out.items.len(),
+            )
+            .map_err(|_| Error::Invalid)?;
+            if let Some(next) = batch.next_cursor {
+                out.next_cursor = Some(format!("{current}:{next}"))
+            }
+            out.items.extend(batch.items);
             Ok(())
         };
         match scope {

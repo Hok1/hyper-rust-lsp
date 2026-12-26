@@ -9,6 +9,7 @@ use syn::visit::Visit;
 pub(in crate::core) struct Packet {
     pub(super) children: Option<Vec<String>>,
     rows: Vec<Row>,
+    returns: Vec<ReturnMismatch>,
     calls: Vec<Call>,
     assignments: Vec<usize>,
     pub(in crate::core) syntax: Option<(usize, usize, Option<usize>)>,
@@ -76,7 +77,75 @@ impl Model {
     }
 }
 
-// v12 stores the start of the Hosted projection before both JSON values.
+#[derive(Serialize, Deserialize)]
+pub(in crate::core) struct ReturnMismatch {
+    pub(in crate::core) span: std::ops::Range<usize>,
+    pub(in crate::core) expected: usize,
+    pub(in crate::core) actual: Option<usize>,
+}
+
+#[derive(Deserialize)]
+pub(in crate::core) struct Diagnostics {
+    pub(in crate::core) syntax: Option<(usize, usize, Option<usize>)>,
+    pub(in crate::core) returns: Vec<ReturnMismatch>,
+}
+
+// Only unconditional free functions and direct returns. Never descend into
+// macros, closures, async blocks or nested items with independent targets.
+fn check_returns(ast: &syn::File, c: &Cancellation) -> Checked<Vec<ReturnMismatch>> {
+    use syn::{Expr, ReturnType, Stmt, Type};
+    let mut problems = Vec::new();
+    if !ast.attrs.is_empty() {
+        return Ok(problems);
+    }
+    for item in &ast.items {
+        check(c)?;
+        let syn::Item::Fn(f) = item else { continue };
+        if !f.attrs.is_empty() {
+            continue;
+        }
+        let expected = match &f.sig.output {
+            ReturnType::Default => 0,
+            ReturnType::Type(_, ty) => match ty.as_ref() {
+                Type::Tuple(t) => t.elems.len(),
+                _ => continue,
+            },
+        };
+        for (i, stmt) in f.block.stmts.iter().enumerate() {
+            let Stmt::Expr(expr, semi) = stmt else {
+                continue;
+            };
+            let value = match expr {
+                Expr::Return(r) if r.attrs.is_empty() => r.expr.as_deref(),
+                _ if semi.is_none() && i + 1 == f.block.stmts.len() => Some(expr),
+                _ => continue,
+            };
+            let actual = match value {
+                None => Some(0),
+                Some(Expr::Lit(l)) if l.attrs.is_empty() => None,
+                Some(Expr::Tuple(t))
+                    if t.attrs.is_empty()
+                        && t.elems
+                            .iter()
+                            .all(|e| matches!(e,Expr::Lit(l) if l.attrs.is_empty())) =>
+                {
+                    Some(t.elems.len())
+                }
+                _ => continue,
+            };
+            if actual != Some(expected) {
+                problems.push(ReturnMismatch {
+                    span: value.unwrap_or(expr).span().byte_range(),
+                    expected,
+                    actual,
+                });
+            }
+        }
+    }
+    Ok(problems)
+}
+
+// v13 stores the start of the Hosted projection before both JSON values.
 // Count without allocating a payload, then stream into the one leased buffer.
 struct Measure<'a> {
     len: usize,
@@ -129,9 +198,11 @@ pub(in crate::core) fn extract(
         };
         let mut hosted_overflow = false;
         let mut calls = Calls::default();
+        let mut returns = Vec::new();
         let mut leaf = None;
         let mut children = None;
         if let Some(ast) = ast {
+            returns = check_returns(&ast, c)?;
             calls.visit_file(&ast);
             let stem = file.strip_suffix(".rs").unwrap();
             let base = match stem {
@@ -174,6 +245,7 @@ pub(in crate::core) fn extract(
         }
         check(c)?;
         let packet = Packet {
+            returns,
             calls: calls.0,
             assignments: calls.1,
             syntax,
