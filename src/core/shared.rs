@@ -162,6 +162,15 @@ impl Connection {
         }
         self.session.reserve(self.working_bytes)
     }
+    pub(super) fn spacing(
+        &self,
+        id: &str,
+        uri: &str,
+        c: &Cancellation,
+    ) -> Result<hosted::facts::Spacing> {
+        self.read::<Option<hosted::facts::Spacing>>(id, uri, c, |_, hosted| hosted)?
+            .ok_or(Error::BudgetExceeded)
+    }
     pub(super) fn syntax(
         &self,
         id: &str,

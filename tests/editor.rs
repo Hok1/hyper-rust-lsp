@@ -254,3 +254,36 @@ fn format_preserves_unselected_text_macros_and_strings() {
         code.replace("item=", "item = ")
     );
 }
+
+#[test]
+fn format_call_separators_preserves_nested_syntax_and_is_idempotent() {
+    let input =
+        "fn f(){let s=outer(inner(1 ,2),\"😀,x\",m!(x,y),|a,b|a+b,);\r\nx.call(1,\r\n 2,  3);}";
+    let expected =
+        "fn f(){let s = outer(inner(1, 2), \"😀,x\", m!(x,y), |a,b|a+b,);\r\nx.call(1,\r\n 2, 3);}";
+    for code in [input, expected] {
+        let (_rt, rust) = setup(code);
+        let (p, h) = rust.connect("a", 65536).unwrap();
+        let e = Editor::new(&h, "a", &|| 1, Some(&p));
+        let page = e.run(
+            e.query(
+                "f",
+                doc(),
+                Action::Format {
+                    selection: None,
+                    newline: "\r\n".into(),
+                    style: "default".into(),
+                },
+                10,
+            ),
+            &Cancellation::default(),
+        );
+        let [Entry::Format { edits, .. }] = page.items.as_slice() else {
+            panic!()
+        };
+        assert_eq!(apply_edits(code, edits).unwrap(), expected);
+        if code == expected {
+            assert!(edits.is_empty());
+        }
+    }
+}
