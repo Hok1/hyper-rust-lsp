@@ -801,6 +801,9 @@ let _=serde_json::json!([{"a":{"b":load()}},load()]);
     let mut input = files();
     input[5].1 = source;
     let p = create_provider("file:///pair", "W", input).unwrap();
+    let mut refs = query("references", 0, 3);
+    refs["includeDeclaration"] = json!(false);
+    assert_eq!(p.query(&refs)["items"].as_array().unwrap().len(), 4);
     for (line, expected) in [
         (2, [false, true, true, false].as_slice()),
         (3, [true, true].as_slice()),
@@ -833,6 +836,7 @@ let _=serde_json::json!([{"a":{"b":load()}},load()]);
 fn malformed_and_shadowed_json_never_publish_partial_call_paths() {
     for code in [
         r#"fn load(){} fn f(){let _=serde_json::json!({"a":load(),"bad":});}"#,
+        r#"fn load(){} use other as serde_json; fn f(){serde_json::json!([load()]);}"#,
         r#"fn load(){} use other::json; fn f(){json!({"items":[load()]});}"#,
     ] {
         let mut input = files();

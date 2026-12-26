@@ -76,7 +76,7 @@ impl Model {
     }
 }
 
-// v11 stores the start of the Hosted projection before both JSON values.
+// v12 stores the start of the Hosted projection before both JSON values.
 // Count without allocating a payload, then stream into the one leased buffer.
 struct Measure<'a> {
     len: usize,
