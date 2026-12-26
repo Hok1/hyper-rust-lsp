@@ -29,6 +29,33 @@ pub(crate) struct Connection {
     root: String,
     spec: Analysis,
 }
+// syn owns an opaque AST and token stream. Charge the larger of the
+// host scratch floor and an estimate for source spans plus lexical units.
+// Long identifiers do not cost one AST node per byte. Punctuation and
+// word starts are deliberately counted even inside comments and literals.
+fn parser_workspace(text: &str, floor: usize, c: &Cancellation) -> Result<usize> {
+    let mut units = 0usize;
+    let mut word = false;
+    for chunk in text.as_bytes().chunks(4096) {
+        if c.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        for &byte in chunk {
+            let next = byte.is_ascii_alphanumeric() || byte == b'_' || !byte.is_ascii();
+            if !byte.is_ascii_whitespace() && (!next || !word) {
+                units += 1;
+            }
+            word = next;
+        }
+    }
+    let tokens = units.saturating_mul(std::mem::size_of::<syn::Item>());
+    Ok(floor.max(
+        text.len()
+            .saturating_mul(std::mem::size_of::<u32>())
+            .saturating_add(tokens),
+    ))
+}
+
 impl SharedRust {
     /// Register once. library is the normalized Cargo library name, not an alias.
     pub fn install(rt: &Runtime, root: &str, library: &str, working_bytes: usize) -> Result<Self> {
@@ -71,7 +98,10 @@ impl SharedRust {
             ..Features::default()
         };
         let prefix = root.to_owned();
-        rt.install(spec.clone(), working_bytes, move |uri, text, c| {
+        if working_bytes == 0 {
+            return Err(Error::Invalid);
+        }
+        rt.install_elastic(spec.clone(), move |uri, text, c, out| {
             let file = uri
                 .strip_prefix(&prefix)
                 .filter(|p| p.ends_with(".rs"))
@@ -79,10 +109,8 @@ impl SharedRust {
             let path = percent_encoding::percent_decode_str(file)
                 .decode_utf8()
                 .map_err(|_| Error::Invalid)?;
-            let capacity = working_bytes
-                .checked_sub(std::mem::size_of::<hyper_lsp_core::shared::Facts>())
-                .ok_or(Error::BudgetExceeded)?;
-            hosted::extract(&workspace, &path, uri, text, c, &features, capacity)
+            let _scratch = out.scratch(parser_workspace(text, working_bytes, c)?)?;
+            hosted::extract(&workspace, &path, uri, text, c, &features, out)
         })?;
         Ok(Self {
             working_bytes,
@@ -258,7 +286,9 @@ impl Connection {
         if self.host.has_manifest() && !self.durable {
             match self.session.view(&self.spec, &uri) {
                 Err(Error::Missing) => {
-                    let _lease = self.session.reserve(self.working_bytes)?;
+                    let _lease =
+                        self.session
+                            .reserve(parser_workspace(text, self.working_bytes, c)?)?;
                     return Ok(Some(context.prepare(files, file, module, base, None, text)));
                 }
                 Err(e) => return Err(e),

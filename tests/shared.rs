@@ -1063,10 +1063,10 @@ fn dense_file_uses_actual_encoded_capacity_and_never_publishes_a_prefix() {
         code.push_str(&format!("pub fn item_{i}(){{}}\n"));
     }
     code.push_str("fn run(){item_2499();}");
-    for allowance in [2_000_000, 64_000] {
-        let budget = Arc::new(Budget::new(100_000_000));
+    for allowance in [100_000_000, 6_000_000] {
+        let budget = Arc::new(Budget::new(allowance));
         let rt = Runtime::new("W", ROOT, budget.clone()).unwrap();
-        let rust = SharedRust::install(&rt, ROOT, "demo", allowance).unwrap();
+        let rust = SharedRust::install(&rt, ROOT, "demo", 2_000_000).unwrap();
         rt.apply(&[
             saved("file:///demo/Cargo.toml", "[package]\nname='demo'"),
             saved(LIB, &code),
@@ -1080,7 +1080,7 @@ fn dense_file_uses_actual_encoded_capacity_and_never_publishes_a_prefix() {
             budget.in_use(),
             budget.peak()
         );
-        if allowance == 2_000_000 {
+        if allowance == 100_000_000 {
             assert_eq!(page.direct(&q).unwrap().range.start.line, 2499);
             assert!(budget.in_use() > 5_000_000);
         } else {
