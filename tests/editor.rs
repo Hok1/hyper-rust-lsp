@@ -332,3 +332,63 @@ fn child_completion_uses_only_the_unique_visible_import() {
         }
     }
 }
+
+#[test]
+fn cross_module_generic_call_displays_only_explicit_type_arguments() {
+    for (args, annotation, expected) in [
+        (
+            "::<Vec<u8>, Result<u16, String>>",
+            Some("[T = Vec<u8>, E = Result<u16, String>]"),
+            Status::Ok,
+        ),
+        ("::<Vec<u8>, _>", None, Status::Partial),
+        ("::<u8>", None, Status::Partial),
+        ("", None, Status::Ok),
+    ] {
+        let call = format!("fn f(){{/*😀*/api::choose{args}(first(), second());}}");
+        let (rt, rust) = setup(&format!("mod api;\n{call}"));
+        rt.apply(&[saved(
+            API,
+            "pub fn choose<T: Clone, E>(value: T, other: E) -> Result<T,E> { Ok(value) }",
+        )])
+        .unwrap();
+        let (p, h) = rust.connect("a", 65536).unwrap();
+        let e = Editor::new(&h, "a", &|| 1, Some(&p));
+        let at =
+            |needle: &str| pos(call[..call.find(needle).unwrap()].encode_utf16().count() as u32);
+        for action in [
+            Action::Hover(at("choose")),
+            Action::SignatureHelp(at("second")),
+        ] {
+            let page = e.run(
+                e.query("generic", doc(), action, 10),
+                &Cancellation::default(),
+            );
+            assert_eq!(page.status, expected, "{args}");
+            let signature = match page.items.as_slice() {
+                [
+                    Entry::Hover {
+                        signature, source, ..
+                    },
+                ] => {
+                    assert_eq!(source.document.uri, API);
+                    signature
+                }
+                [
+                    Entry::SignatureHelp {
+                        signatures,
+                        active_parameter: Some(1),
+                        ..
+                    },
+                ] => &signatures[0],
+                _ => panic!("missing call information {args}"),
+            };
+            assert!(signature.contains("choose<T: Clone, E>"));
+            if let Some(note) = annotation {
+                assert!(signature.ends_with(note), "{signature}");
+            } else {
+                assert!(!signature.contains("[T ="));
+            }
+        }
+    }
+}
