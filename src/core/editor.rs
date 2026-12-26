@@ -17,7 +17,7 @@ impl EditorProvider for RustProvider {
             language: "rust".into(),
             major: 1,
             config: serde_json::to_string(&self.target).expect("serializable target"),
-            index_version: 8,
+            index_version: 9,
             operations: if self.shared.is_some() {
                 vec![
                     Kind::Completion,
@@ -25,6 +25,7 @@ impl EditorProvider for RustProvider {
                     Kind::SignatureHelp,
                     Kind::Diagnostics,
                     Kind::CodeActions,
+                    Kind::Format,
                 ]
             } else {
                 vec![]
@@ -43,6 +44,26 @@ impl EditorProvider for RustProvider {
         let snap = h.read(&q.session_id, &doc.uri).map_err(|_| Status::Stale)?;
         if doc.version != snap.version || snap.revision != q.revision {
             return Err(Status::Stale);
+        }
+        if let Action::Format {
+            selection,
+            style,
+            newline,
+        } = &q.action
+        {
+            if style != "default" || !matches!(newline.as_str(), "\n" | "\r\n") {
+                return Err(Status::Unsupported);
+            }
+            let packet = self
+                .shared
+                .as_ref()
+                .ok_or(Status::Unsupported)?
+                .load(&doc.uri, &snap.text, c)
+                .map_err(super::hosted::facts::status)?;
+            if packet.syntax.is_some() {
+                return gap("invalid Rust syntax; no formatting edits");
+            }
+            return format_assignments(&snap.text, *selection, packet.assignments, c);
         }
         if matches!(
             q.action,
@@ -338,4 +359,77 @@ fn complete(
         count += 1;
     }
     Ok(out)
+}
+
+// Built-in whitespace rule. Only syn assignment tokens, never text inside
+// strings, comments, macro arguments or tokens outside the selected range.
+fn format_assignments(
+    text: &str,
+    selection: Option<Range>,
+    mut offsets: Vec<usize>,
+    c: &Cancellation,
+) -> Outcome<Batch> {
+    let (lo, hi) = if let Some(r) = selection {
+        (
+            byte_offset(text, r.start).map_err(|_| Status::Error)?,
+            byte_offset(text, r.end).map_err(|_| Status::Error)?,
+        )
+    } else {
+        (0, text.len())
+    };
+    let mut edits = Vec::new();
+    offsets.sort_unstable();
+    let mut previous = 0;
+    let mut pos = Position {
+        line: 0,
+        character: 0,
+    };
+    let mut advance = |offset: usize| {
+        for ch in text[previous..offset].chars() {
+            if ch == '\n' {
+                pos.line += 1;
+                pos.character = 0;
+            } else {
+                pos.character += ch.len_utf16() as u32;
+            }
+        }
+        previous = offset;
+        pos
+    };
+    for i in offsets {
+        if c.cancelled() {
+            return Err(Status::Cancelled);
+        }
+        if text.as_bytes().get(i) != Some(&b'=') {
+            return Err(Status::Error);
+        }
+        let before = text[..i].trim_end_matches([' ', '\t']);
+        let after = text[i + 1..].trim_start_matches([' ', '\t']);
+        let start = before.len();
+        let end = text.len() - after.len();
+        if start < lo
+            || end > hi
+            || before.ends_with(['\r', '\n'])
+            || after.starts_with(['\r', '\n'])
+            || text[start..end] == *" = "
+        {
+            continue;
+        }
+        let range = Range {
+            start: advance(start),
+            end: advance(end),
+        };
+        edits.push(Edit {
+            range,
+            expected: text[start..end].into(),
+            insert: " = ".into(),
+        });
+    }
+    Ok(Batch {
+        items: vec![Entry::Format {
+            id: "rust.assignment-spacing".into(),
+            edits,
+        }],
+        ..Default::default()
+    })
 }
