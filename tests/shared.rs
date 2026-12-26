@@ -877,3 +877,34 @@ fn every_reachable_implementation_and_reference_across_pages() {
     }
     assert_eq!(rust.parses(), 256);
 }
+
+#[test]
+fn library_cfg_does_not_select_binary_branches_or_reparse_main() {
+    let (rt, _, _) = setup();
+    let main = "file:///demo/src/main.rs";
+    let code = "#[cfg(windows)] fn go(){}\n#[cfg(not(windows))] fn go(){}\nfn call(){go();}";
+    rt.apply(&[saved(LIB, code), saved(main, code)]).unwrap();
+    let target = hyper_rust_lsp::core::TrustedLibraryTarget {
+        source: "fixture".into(),
+        package: "demo".into(),
+        library: "demo".into(),
+        triple: "x86_64-pc-windows-msvc".into(),
+        target_os: "windows".into(),
+        windows: true,
+        test: false,
+        features: None,
+    };
+    let shared = SharedRust::install_with_targets(&rt, ROOT, "demo", 2 << 20, &[target]).unwrap();
+    let (p, h) = shared.connect("a", 65536).unwrap();
+    let (q, page) = definition(&p, &h, LIB, 2, 10);
+    assert_eq!(page.direct(&q).unwrap().range.start.line, 0);
+    let (q, page) = definition(&p, &h, main, 2, 10);
+    assert!(page.direct(&q).is_none());
+    assert_eq!(page.items.len(), 2);
+    assert!(
+        page.items
+            .iter()
+            .all(|i| i.uri == main && i.confidence == Confidence::Inferred)
+    );
+    assert_eq!(shared.parses(), 2);
+}

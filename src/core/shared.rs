@@ -5,6 +5,12 @@ use crate::{Features, Index};
 use hyper_lsp_core::shared::{Analysis, Runtime, Session};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+// This chooses a projection, not a Cargo target. A custom [lib] path
+// pointing to main.rs still uses the live Cargo context in leaf().
+pub(super) fn library_projection(file: &str, features: &Features) -> bool {
+    features.target.is_some() && file != "src/main.rs"
+}
+
 pub struct SharedRust {
     working_bytes: usize,
     runtime: Runtime,
@@ -51,7 +57,12 @@ impl SharedRust {
         let spec = Analysis {
             provider: "rust".into(),
             version: 9,
-            config: serde_json::json!([workspace, root, library, target]).to_string(),
+            config: if target.is_some() {
+                serde_json::json!([workspace, root, library, target, "neutral-main-v1"])
+            } else {
+                serde_json::json!([workspace, root, library, target])
+            }
+            .to_string(),
         };
         let parses = Arc::new(AtomicUsize::new(0));
         let features = Features {
@@ -242,7 +253,7 @@ impl Connection {
         }
         // A root library's target selection cannot be applied to another
         // package or its binary. Retain the original parser in that case.
-        if context.configured_target != context.features.target.is_some() {
+        if context.configured_target != library_projection(file, &context.features) {
             return Ok(None);
         }
         let Some(mut part) = self.read::<Option<Index>>(id, &uri, c, |nav, _| nav)? else {

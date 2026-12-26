@@ -140,7 +140,7 @@ pub(in crate::core) fn extract(
             let mut index = Index {
                 module: "@".into(),
                 tauri: true,
-                configured_target: features.target.is_some(),
+                configured_target: crate::core::shared::library_projection(file, features),
                 features: Arc::new(features.clone()),
                 filename: file.into(),
                 ..Index::default()
