@@ -1,4 +1,4 @@
-# Rust 共享文件事实 · Windows x64 v0.1.4
+# Rust 共享文件事实 · Windows x64 v0.1.5
 
 基于 Rust v0.1.0 f72191734a039e792916dda49492cf7e59f79dcf。Cargo.toml、Cargo.lock、docs/CORE_REVISION 固定 Core 8e1b28e568a1364865430d124597695585d1404b。默认不启用 SQLite。
 

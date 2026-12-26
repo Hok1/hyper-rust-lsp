@@ -104,7 +104,7 @@ dependencies = [
 
 [[package]]
 name = "hyper-rust-lsp"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "hyper-lsp-core",
  "percent-encoding",

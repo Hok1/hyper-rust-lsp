@@ -1,6 +1,6 @@
 # hyper-rust-lsp
 
-离线 Rust 导航原型，提供 Rust 库、CLI 和单根 stdio 服务。当前版本 0.1.4。遵循 [H1](docs/contract.md)，已链接 [锁定版本的 Core](docs/CORE_REVISION)。见 [发布和体积测量](docs/release.md)。
+离线 Rust 导航原型，提供 Rust 库、CLI 和单根 stdio 服务。当前版本 0.1.5。遵循 [H1](docs/contract.md)，已链接 [锁定版本的 Core](docs/CORE_REVISION)。见 [发布和体积测量](docs/release.md)。
 
 Windows x64 的 index 和 query 共用 [Core 文件事实](docs/shared-rust.md)。默认内存运行。发布 CLI 不链接 SQLite。显式启用 sqlite 特性的源码构建可通过 --cache-dir 指定工程外的专用私有目录。--cache-stats 在 stderr 输出解析、磁盘命中与租约统计。
 
