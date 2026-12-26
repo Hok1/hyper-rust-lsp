@@ -62,22 +62,14 @@ impl Packet {
         }
         Ok(self)
     }
-
-    pub(super) fn len(&self) -> usize {
-        self.rows.len()
-    }
 }
 impl Model {
-    pub(super) fn append(&mut self, packet: Packet, doc: &Document) -> Checked<()> {
-        if self.rows.len() + packet.rows.len() > MAX_ROWS {
-            return Err(Status::BudgetExceeded);
-        }
+    pub(super) fn append(&mut self, packet: Packet, doc: &Document) {
         if let Some(g) = &mut self.graph {
             g.merge(packet.graph, doc, self.rows.len(), packet.rows.len());
         }
         self.gap |= packet.gap;
         self.rows.extend(packet.rows.into_iter().map(|r| r.0));
-        Ok(())
     }
 }
 
@@ -123,7 +115,8 @@ pub(in crate::core) fn extract(
             let mut guard = bounded::Unsupported::default();
             guard.visit_file(&ast);
             let mut dirs = Vec::new();
-            if !guard.conditional && bounded::modules(base, &ast.items, &mut dirs, MAX_ROWS).is_ok()
+            if !guard.conditional
+                && bounded::modules(base, &ast.items, &mut dirs, text.len()).is_ok()
             {
                 children = Some(dirs);
             }

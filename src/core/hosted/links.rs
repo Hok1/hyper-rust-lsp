@@ -233,7 +233,7 @@ pub(super) fn relations(
         b.continuation = None;
     }
     let root = url::Url::parse(&p.root).map_err(|_| Status::Error)?;
-    let mut docs = BTreeMap::new();
+    let docs = std::sync::Mutex::new(BTreeMap::new());
     let mut hash = DefaultHasher::new();
     (s.generation, s.revision, &s.document.uri).hash(&mut hash);
     let read = |path: &str, left: usize| {
@@ -256,7 +256,7 @@ pub(super) fn relations(
             return Err(Error::BudgetExceeded);
         }
         (path, snap.version, &snap.text).hash(&mut hash);
-        docs.insert(
+        docs.lock().map_err(|_| Error::Unavailable)?.insert(
             path.to_owned(),
             Document {
                 uri,
@@ -265,21 +265,22 @@ pub(super) fn relations(
         );
         Ok(Some(snap.text))
     };
-    let mut packets = BTreeMap::new();
+    let mut model = Model {
+        graph: Some(Graph::default()),
+        ..Default::default()
+    };
+    // Each path consumes at least one byte of the host input lease. Walk only
+    // reachable modules and merge each projection before reading the next.
     let files = if let Some(shared) = &p.shared {
-        let mut remaining = MAX_ROWS;
-        crate::bounded::walk(32, cap, read, |path, _, text| {
+        crate::bounded::walk(cap, cap, read, |path, _, text| {
             let uri = root.join(path).map_err(|_| Error::Invalid)?.to_string();
             let mut packet = shared.load(&uri, text, c)?;
             let children = packet.children.take().ok_or(Error::Unavailable)?;
-            remaining = remaining
-                .checked_sub(packet.len())
-                .ok_or(Error::BudgetExceeded)?;
-            packets.insert(path.to_owned(), packet);
+            model.append(packet, &docs.lock().map_err(|_| Error::Unavailable)?[path]);
             Ok(children)
         })
     } else {
-        crate::bounded_crate(32, cap, read)
+        crate::bounded_crate(cap, cap, read)
     };
     let files = match files {
         Ok(files) => files,
@@ -288,23 +289,15 @@ pub(super) fn relations(
         Err(Error::BudgetExceeded) => return Err(Status::BudgetExceeded),
         Err(_) => return partial(q),
     };
+    let docs = docs.into_inner().map_err(|_| Status::Error)?;
     if !docs.values().any(|d| *d == s.document) {
         return partial(q);
     }
-    let mut model = Model {
-        graph: Some(Graph::default()),
-        ..Default::default()
-    };
     let multiple = files.contains_key("src/lib.rs") && files.contains_key("src/main.rs");
     if multiple {
         return partial(q);
     }
-    if p.shared.is_some() {
-        for (path, packet) in packets {
-            check(c)?;
-            model.append(packet, &docs[&path])?;
-        }
-    } else {
+    if p.shared.is_none() {
         super::parse_task(|| {
             for (path, text) in &files {
                 let Some(src) = path
