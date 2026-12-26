@@ -151,6 +151,8 @@ type GuardSpans = (std::ops::Range<usize>, std::ops::Range<usize>);
 // Most leaf files do not need import, cfg or implementation tables.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Relations {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    opaque_macros: Vec<std::ops::Range<usize>>,
     private: BTreeSet<Arc<str>>,
     type_uses: Vec<(std::ops::Range<usize>, String)>,
     conditional: BTreeSet<String>,
@@ -650,7 +652,7 @@ impl Index {
             &mut References {
                 idx: self,
                 module,
-                shadowed_matches: ast.items.iter().any(shadows_matches),
+                shadowed: MacroScope::default().imports(&ast.items),
             },
             &ast,
         );
@@ -1255,12 +1257,16 @@ impl Index {
                 return true;
             }
             self.parts.get(file).is_some_and(|part| {
-                part.refs.at(i).any(|(s, path)| {
-                    self.resolve_checked(path.to_owned()).1
-                        || s.kind == Kind::Candidate
-                        || (s.kind == Kind::Managed
-                            && !matches!(defs,[d] if d.kind==Kind::Inherent))
-                })
+                part.relations()
+                    .opaque_macros
+                    .iter()
+                    .any(|range| range.contains(&i))
+                    || part.refs.at(i).any(|(s, path)| {
+                        self.resolve_checked(path.to_owned()).1
+                            || s.kind == Kind::Candidate
+                            || (s.kind == Kind::Managed
+                                && !matches!(defs,[d] if d.kind==Kind::Inherent))
+                    })
             })
         })
     }
@@ -1569,24 +1575,69 @@ impl<'ast> syn::visit::Visit<'ast> for Calls<'_> {
     }
 }
 
-fn shadows_matches(item: &Item) -> bool {
-    fn binds(tree: &UseTree) -> bool {
-        match tree {
-            UseTree::Name(n) => n.ident == "matches",
-            UseTree::Rename(r) => r.rename == "matches",
-            UseTree::Path(p) => binds(&p.tree),
-            UseTree::Group(g) => g.items.iter().any(binds),
-            UseTree::Glob(_) => false,
-        }
+// Explicit use bindings are visible throughout their scope. Local
+// macro_rules definitions instead take effect in lexical order.
+#[derive(Clone, Copy, Default)]
+struct MacroScope(u16);
+impl MacroScope {
+    fn bit(name: &str) -> u16 {
+        const NAMES: &[&str] = &[
+            "matches",
+            "format",
+            "assert",
+            "assert_eq",
+            "assert_ne",
+            "debug_assert",
+            "debug_assert_eq",
+            "debug_assert_ne",
+            "json",
+        ];
+        NAMES.iter().position(|&n| n == name).map_or(0, |i| 1 << i)
     }
-    match item {
-        Item::Macro(m) => m.ident.as_ref().is_some_and(|id| id == "matches"),
-        Item::Use(u) => binds(&u.tree),
-        _ => false,
+    fn imports<'a>(mut self, items: impl IntoIterator<Item = &'a Item>) -> Self {
+        for item in items {
+            if let Item::Use(u) = item {
+                self.bind(&u.tree, None)
+            }
+        }
+        self
+    }
+    fn bind(&mut self, tree: &UseTree, source: Option<&str>) {
+        match tree {
+            UseTree::Name(n) => {
+                let name = n.ident.to_string();
+                if !matches!(
+                    (source, name.as_str()),
+                    (Some("serde_json"), "json")
+                        | (
+                            Some("std" | "core"),
+                            "matches"
+                                | "assert"
+                                | "assert_eq"
+                                | "assert_ne"
+                                | "debug_assert"
+                                | "debug_assert_eq"
+                                | "debug_assert_ne"
+                        )
+                        | (Some("std"), "format")
+                ) {
+                    self.0 |= Self::bit(&name);
+                }
+            }
+            UseTree::Rename(r) => self.0 |= Self::bit(&r.rename.to_string()),
+            UseTree::Path(p) if source.is_none() => self.bind(&p.tree, Some(&p.ident.to_string())),
+            UseTree::Path(p) => self.bind(&p.tree, Some("")),
+            UseTree::Group(g) => {
+                for item in &g.items {
+                    self.bind(item, source)
+                }
+            }
+            UseTree::Glob(_) => {}
+        }
     }
 }
 struct References<'a> {
-    shadowed_matches: bool,
+    shadowed: MacroScope,
     idx: &'a mut Index,
     module: &'a str,
 }
@@ -1615,7 +1666,7 @@ impl<'ast> syn::visit::Visit<'ast> for References<'_> {
         if let Some((_, items)) = &m.content {
             let module = format!("{}::{}", self.module, m.ident);
             let mut nested = References {
-                shadowed_matches: self.shadowed_matches || items.iter().any(shadows_matches),
+                shadowed: self.shadowed.imports(items),
                 idx: self.idx,
                 module: &module,
             };
@@ -1625,19 +1676,37 @@ impl<'ast> syn::visit::Visit<'ast> for References<'_> {
         }
     }
     fn visit_block(&mut self, block: &'ast syn::Block) {
-        let old = self.shadowed_matches;
-        self.shadowed_matches |= block
-            .stmts
-            .iter()
-            .any(|s| matches!(s,syn::Stmt::Item(i) if shadows_matches(i)));
+        let old = self.shadowed;
+        self.shadowed = old.imports(block.stmts.iter().filter_map(|s| match s {
+            syn::Stmt::Item(i) => Some(i),
+            _ => None,
+        }));
         syn::visit::visit_block(self, block);
-        self.shadowed_matches = old;
+        self.shadowed = old;
+    }
+    fn visit_item_macro(&mut self, item: &'ast syn::ItemMacro) {
+        if item.mac.path.is_ident("macro_rules")
+            && let Some(name) = &item.ident
+        {
+            self.shadowed.0 |= MacroScope::bit(&name.to_string());
+        }
+        syn::visit::visit_item_macro(self, item)
     }
     fn visit_macro(&mut self, m: &'ast syn::Macro) {
         // Read explicit paths only. Never expand a project macro.
         let name = path_name(&m.path);
-        if ((name == "matches" && !self.shadowed_matches)
-            || matches!(name.as_str(), "std::matches" | "core::matches"))
+        if self.shadowed.0 & MacroScope::bit(&name) != 0 {
+            let delimiters = m.delimiter.span();
+            self.idx
+                .relations_mut()
+                .opaque_macros
+                .push(delimiters.open().byte_range().end..delimiters.close().byte_range().start);
+            if let Some(id) = m.path.get_ident() {
+                self.record(format!("macro::{id}"), id)
+            }
+            return;
+        }
+        if (name == "matches" || matches!(name.as_str(), "std::matches" | "core::matches"))
             && let Ok(subject) = m.parse_body_with(|input: syn::parse::ParseStream| {
                 let subject = input.parse::<syn::Expr>()?;
                 input.parse::<syn::Token![,]>()?;

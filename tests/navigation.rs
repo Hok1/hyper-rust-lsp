@@ -757,3 +757,36 @@ fn recursive_prefix_import_stays_partial() {
     assert_eq!(r["complete"], false);
     assert_eq!(r["items"], json!([]));
 }
+
+#[test]
+fn explicit_macro_shadowing_does_not_invent_argument_references() {
+    for code in [
+        "fn go(){}\nmacro_rules! assert { ($($t:tt)*)=>{} }\nfn f(){assert!(go());}",
+        "fn go(){}\nuse custom::{log as format};\nfn f(){format!(go());}",
+        "fn go(){}\nfn f(){use custom::json;json!(go());}",
+    ] {
+        let mut input = files();
+        input[5].1 = code;
+        let p = create_provider("file:///pair", "W", input).unwrap();
+        let (line, last) = code.rsplit_once('\n').unwrap();
+        let r = p.query(&query(
+            "definition",
+            line.lines().count() as u32,
+            last.find("go()").unwrap() as u32,
+        ));
+        assert_eq!(r["items"], json!([]), "{code}");
+        assert_eq!(r["status"], "partial");
+        assert_eq!(r["complete"], false);
+    }
+}
+
+#[test]
+fn macro_shadowing_respects_textual_order_and_block_boundaries() {
+    let mut input = files();
+    input[5].1 = "fn go()->bool{true}\nfn f(){\nassert!(go());\n{macro_rules! assert { ($($t:tt)*)=>{} }\nassert!(go());}\nassert!(go());\n}";
+    let p = create_provider("file:///pair", "W", input).unwrap();
+    for (line, n) in [(2, 1), (4, 0), (5, 1)] {
+        let r = p.query(&query("definition", line, 8));
+        assert_eq!(r["items"].as_array().unwrap().len(), n, "line {line}");
+    }
+}
