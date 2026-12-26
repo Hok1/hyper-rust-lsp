@@ -993,3 +993,99 @@ fn nested_trait_arguments_keep_constructor_order_and_path_identity() {
         }
     }
 }
+
+#[test]
+fn desktop_lease_keeps_tail_navigation_completion_and_structure() {
+    use hyper_lsp_core::editor::{Action, Editor, Entry};
+    for bytes in [15_594, 46_426, 2_000_000] {
+        let budget = Arc::new(Budget::new(100_000_000));
+        let rt = Runtime::new("W", ROOT, budget.clone()).unwrap();
+        let shared = SharedRust::install(&rt, ROOT, "demo", 2_000_000).unwrap();
+        let tail = "\nfn tail() {}\nfn call(){tail();}";
+        let mut code = "fn filler() { let _ = 42; }\n".to_owned();
+        code.push_str("//");
+        code.push_str(&"x".repeat(bytes - code.len() - tail.len()));
+        code.push_str(tail);
+        rt.apply(&[
+            saved("file:///demo/Cargo.toml", "[package]\nname='demo'"),
+            saved(LIB, &code),
+        ])
+        .unwrap();
+        let (p, h) = shared.connect("a", 4_000_000).unwrap();
+        let now = Instant::now();
+        let (q, page) = definition(&p, &h, LIB, 3, 10);
+        assert_eq!(page.status, Status::Ok, "{bytes}");
+        assert_eq!(page.direct(&q).unwrap().range.start.line, 2);
+        let first = now.elapsed();
+        let c = Cancellation::default();
+        let e = Editor::new(&h, "a", &|| 1, Some(&p));
+        let page = e.run(
+            e.query(
+                "c",
+                doc(1).into(),
+                Action::Completion {
+                    position: Position {
+                        line: 3,
+                        character: 12,
+                    },
+                    trigger: None,
+                },
+                20,
+            ),
+            &c,
+        );
+        assert!(
+            page.items
+                .iter()
+                .any(|i| matches!(i,Entry::Completion{label,..} if label=="tail"))
+        );
+        let v = Hosted::new(&h, "a", &|| 1, Some(&p));
+        let rows = v.structure(&v.query("s", doc(1), None, 10), &c);
+        assert!(
+            rows.items
+                .iter()
+                .any(|d| d.name == "tail" && d.selection.start.line == 2)
+        );
+        assert_eq!(shared.parses(), 1);
+        eprintln!(
+            "source={bytes} first={first:?} combined={:?} peak={} retained={}",
+            now.elapsed(),
+            budget.peak(),
+            budget.in_use()
+        );
+    }
+}
+
+#[test]
+fn dense_file_uses_actual_encoded_capacity_and_never_publishes_a_prefix() {
+    let mut code = String::new();
+    for i in 0..2500 {
+        code.push_str(&format!("pub fn item_{i}(){{}}\n"));
+    }
+    code.push_str("fn run(){item_2499();}");
+    for allowance in [2_000_000, 64_000] {
+        let budget = Arc::new(Budget::new(100_000_000));
+        let rt = Runtime::new("W", ROOT, budget.clone()).unwrap();
+        let rust = SharedRust::install(&rt, ROOT, "demo", allowance).unwrap();
+        rt.apply(&[
+            saved("file:///demo/Cargo.toml", "[package]\nname='demo'"),
+            saved(LIB, &code),
+        ])
+        .unwrap();
+        let (p, h) = rust.connect("a", 4_000_000).unwrap();
+        let (q, page) = definition(&p, &h, LIB, 2500, 10);
+        eprintln!(
+            "dense source={} allowance={allowance} retained={} peak={}",
+            code.len(),
+            budget.in_use(),
+            budget.peak()
+        );
+        if allowance == 2_000_000 {
+            assert_eq!(page.direct(&q).unwrap().range.start.line, 2499);
+            assert!(budget.in_use() > 5_000_000);
+        } else {
+            assert_eq!(page.status, Status::BudgetExceeded);
+            assert!(!page.complete && page.items.is_empty());
+        }
+    }
+}

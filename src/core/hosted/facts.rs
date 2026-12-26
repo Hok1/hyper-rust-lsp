@@ -76,6 +76,48 @@ impl Model {
     }
 }
 
+// Core settles the actual Vec capacity plus its Facts header. Grow inside
+// that allowance while serializing, never allocate an oversized JSON packet.
+struct Output<'a> {
+    bytes: Vec<u8>,
+    limit: usize,
+    cancel: &'a Cancellation,
+}
+impl std::io::Write for Output<'_> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let end = self.bytes.len().saturating_add(data.len());
+        if end > self.limit || self.cancel.cancelled() {
+            return Err(std::io::ErrorKind::Other.into());
+        }
+        if end > self.bytes.capacity() {
+            let next = end
+                .max(self.bytes.capacity().saturating_mul(2))
+                .min(self.limit);
+            self.bytes
+                .try_reserve_exact(next - self.bytes.len())
+                .map_err(std::io::Error::other)?;
+        }
+        self.bytes.extend_from_slice(data);
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+impl Output<'_> {
+    fn append(&mut self, value: &impl Serialize) -> Checked<()> {
+        serde_json::to_writer(&mut *self, value).map_err(|e| {
+            if self.cancel.cancelled() {
+                Status::Cancelled
+            } else if e.is_io() {
+                Status::BudgetExceeded
+            } else {
+                Status::Error
+            }
+        })
+    }
+}
+
 pub(in crate::core) fn extract(
     workspace: &str,
     file: &str,
@@ -83,8 +125,16 @@ pub(in crate::core) fn extract(
     text: &str,
     c: &Cancellation,
     features: &crate::Features,
+    limit: usize,
 ) -> CoreResult<Vec<u8>> {
-    let mut output = Vec::new();
+    if limit < 4 {
+        return Err(Error::BudgetExceeded);
+    }
+    let mut output = Output {
+        bytes: vec![0; 4],
+        limit,
+        cancel: c,
+    };
     parse_task(|| {
         check(c)?;
         if let Some(counter) = &features.counter {
@@ -163,16 +213,15 @@ pub(in crate::core) fn extract(
         };
         // One Core lease, two independently decodable projections. Neither
         // navigation nor Hosted needs to allocate the other projection.
-        output.extend_from_slice(&[0; 4]);
-        serde_json::to_writer(&mut output, &leaf).map_err(|_| Status::Error)?;
-        let boundary = u32::try_from(output.len()).map_err(|_| Status::BudgetExceeded)?;
-        output[..4].copy_from_slice(&boundary.to_le_bytes());
+        output.append(&leaf)?;
+        let boundary = u32::try_from(output.bytes.len()).map_err(|_| Status::BudgetExceeded)?;
+        output.bytes[..4].copy_from_slice(&boundary.to_le_bytes());
         if hosted_overflow {
-            output.extend_from_slice(b"null");
+            output.append(&())?
         } else {
-            serde_json::to_writer(&mut output, &packet).map_err(|_| Status::Error)?;
+            output.append(&packet)?
         }
-        output.shrink_to_fit();
+        output.bytes.shrink_to_fit();
         Ok(())
     })
     .map_err(|s| match s {
@@ -180,7 +229,7 @@ pub(in crate::core) fn extract(
         Status::BudgetExceeded => Error::BudgetExceeded,
         _ => Error::Unavailable,
     })?;
-    Ok(output)
+    Ok(output.bytes)
 }
 impl Packet {
     pub(in crate::core) fn declarations(self) -> impl Iterator<Item = Declaration> {
