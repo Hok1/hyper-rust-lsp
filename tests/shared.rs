@@ -722,6 +722,7 @@ fn unknown_cfg_module_is_not_certain() {
 
 #[test]
 fn unrelated_unknown_modules_do_not_hide_proven_parent_function() {
+    use hyper_rust_lsp::core::TrustedLibraryTarget;
     let (rt, _, _) = setup();
     let target = TrustedLibraryTarget {
         source: "fixture".into(),
@@ -755,6 +756,17 @@ fn unrelated_unknown_modules_do_not_hide_proven_parent_function() {
             character: 19
         }
     );
+    for guarded in [
+        code.replace("use super::*;", "#[cfg(other)] use super::*;"),
+        code.replace("use super::*;", "use super::*; use unknown::*;"),
+        code.replace("#[cfg(windows)]", "#[cfg_attr(other, cfg(unix))]"),
+    ] {
+        rt.apply(&[saved(child, &guarded)]).unwrap();
+        let (r, page) = definition(&p, &h, child, 2, 10);
+        assert_eq!(page.status, Status::Partial);
+        assert!(page.direct(&r).is_none());
+    }
+    rt.apply(&[saved(child, code)]).unwrap();
     rt.apply(&[saved(
         LIB,
         &root.replace("mod child;", "#[cfg(other)] mod child;"),
