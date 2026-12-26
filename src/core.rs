@@ -180,7 +180,7 @@ impl RustProvider {
             return Err(Error::Missing);
         }
         if let Some(connection) = &self.shared {
-            let remaining = std::sync::atomic::AtomicUsize::new(left);
+            let remaining = Mutex::new(left);
             let read = |file: &str| {
                 let Some(uri) = deferred.get(file) else {
                     return Ok(files[file].clone());
@@ -189,10 +189,10 @@ impl RustProvider {
                 if snap.revision != r.revision {
                     return Err(Error::Stale);
                 }
-                use std::sync::atomic::Ordering::Relaxed;
-                remaining
-                    .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(snap.text.len()))
-                    .map_err(|_| Error::BudgetExceeded)?;
+                let mut bytes = remaining.lock().map_err(|_| Error::Unavailable)?;
+                *bytes = bytes
+                    .checked_sub(snap.text.len())
+                    .ok_or(Error::BudgetExceeded)?;
                 Ok(snap.text)
             };
             let index = connection.index(&files, &b.engine.features, c, &read)?;
