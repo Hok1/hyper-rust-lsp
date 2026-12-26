@@ -985,15 +985,39 @@ impl Index {
         format!("{base}::{rest}")
     }
     fn resolve(&self, path: String) -> BTreeSet<String> {
+        self.resolve_checked(path).0
+    }
+    // Guard expanding cycles by alias identity on the current DFS branch.
+    // Comparing the resulting strings alone misses A -> A::B -> A::B::B.
+    fn resolve_checked(&self, path: String) -> (BTreeSet<String>, bool) {
+        enum Step<'a> {
+            Path(String),
+            Leave(&'a str),
+        }
+        let mut active = BTreeSet::new();
+        let mut cycle = false;
         let mut seen = BTreeSet::new();
-        let mut todo = vec![path];
-        while let Some(p) = todo.pop() {
-            if seen.len() > 128 || !seen.insert(p.clone()) {
-                continue;
-            }
+        let mut todo = vec![Step::Path(path)];
+        while let Some(step) = todo.pop() {
+            let p = match step {
+                Step::Leave(key) => {
+                    active.remove(key);
+                    continue;
+                }
+                Step::Path(path) => path,
+            };
             let mut prefix = p.as_str();
             loop {
-                if let Some(a) = self.relations().aliases.get(prefix) {
+                if let Some((key, a)) = self.relations().aliases.get_key_value(prefix) {
+                    if active.contains(key.as_str()) {
+                        cycle = true;
+                        break;
+                    }
+                    if !seen.insert(p.clone()) {
+                        break;
+                    }
+                    active.insert(key.as_str());
+                    todo.push(Step::Leave(key));
                     for v in a {
                         let next = format!("{v}{}", &p[prefix.len()..]);
                         // Apply privacy at a crate boundary, before following public re-exports.
@@ -1011,17 +1035,18 @@ impl Index {
                                 continue;
                             }
                         }
-                        todo.push(next)
+                        todo.push(Step::Path(next))
                     }
                     break;
                 }
                 let Some((parent, _)) = prefix.rsplit_once("::") else {
+                    seen.insert(p);
                     break;
                 };
                 prefix = parent;
             }
         }
-        seen
+        (seen, cycle)
     }
 }
 fn path_name(p: &syn::Path) -> String {
@@ -1169,13 +1194,17 @@ impl Index {
             return false;
         }
         let mut path = std::borrow::Cow::Borrowed(path);
-        for _ in 0..128 {
+        let mut visited = BTreeSet::new();
+        loop {
             let mut prefix = path.as_ref();
             loop {
                 if self.relations().unresolved_globs.contains(prefix) {
                     return false;
                 }
-                if let Some(aliases) = self.relations().aliases.get(prefix) {
+                if let Some((key, aliases)) = self.relations().aliases.get_key_value(prefix) {
+                    if !visited.insert(key) {
+                        return false;
+                    }
                     if prefix
                         .rsplit_once("::")
                         .is_some_and(|(scope, _)| self.relations().unresolved_globs.contains(scope))
@@ -1197,7 +1226,6 @@ impl Index {
                 prefix = parent;
             }
         }
-        false
     }
     fn guard(&self, file: &str, offset: usize) -> Option<&str> {
         self.parts
@@ -1227,8 +1255,9 @@ impl Index {
                 return true;
             }
             self.parts.get(file).is_some_and(|part| {
-                part.refs.at(i).any(|(s, _)| {
-                    s.kind == Kind::Candidate
+                part.refs.at(i).any(|(s, path)| {
+                    self.resolve_checked(path.to_owned()).1
+                        || s.kind == Kind::Candidate
                         || (s.kind == Kind::Managed
                             && !matches!(defs,[d] if d.kind==Kind::Inherent))
                 })
