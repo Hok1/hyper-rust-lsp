@@ -76,6 +76,73 @@ fn arguments(
         .collect()
 }
 
+// Compare already parsed type spans without expanding aliases or running
+// another parser. Only fully qualified standard constructors are admissible.
+// Track remaining arguments iteratively so nesting cannot grow the call stack.
+fn nested_binding(
+    mut expected: &str,
+    mut actual: &str,
+    params: &[String],
+    args: &[String],
+) -> bool {
+    let mut remaining = Vec::<u8>::new();
+    loop {
+        expected = expected.trim_start();
+        actual = actual.trim_start();
+        let end = expected.find(['<', ',', '>']).unwrap_or(expected.len());
+        let name = expected[..end].trim_end();
+        let arity = match name {
+            "::std::vec::Vec"
+            | "::alloc::vec::Vec"
+            | "::std::option::Option"
+            | "::core::option::Option"
+            | "::std::boxed::Box"
+            | "::alloc::boxed::Box" => 1,
+            "::std::result::Result" | "::core::result::Result" => 2,
+            _ => 0,
+        };
+        let target = if arity > 0 {
+            name
+        } else if let Some(i) = params.iter().position(|p| p == name) {
+            args[i].as_str()
+        } else if primitive(name) {
+            name
+        } else {
+            return false;
+        };
+        expected = &expected[end..];
+        let Some(rest) = actual.strip_prefix(target) else {
+            return false;
+        };
+        actual = rest.trim_start();
+        if arity > 0 {
+            let (Some(e), Some(a)) = (expected.strip_prefix('<'), actual.strip_prefix('<')) else {
+                return false;
+            };
+            remaining.push(arity);
+            expected = e;
+            actual = a;
+            continue;
+        }
+        loop {
+            let Some(count) = remaining.last_mut() else {
+                return expected.is_empty() && actual.is_empty();
+            };
+            *count -= 1;
+            let sep = if *count == 0 { '>' } else { ',' };
+            let (Some(e), Some(a)) = (expected.strip_prefix(sep), actual.strip_prefix(sep)) else {
+                return false;
+            };
+            expected = e.trim_start();
+            actual = a.trim_start();
+            if sep == ',' {
+                break;
+            }
+            remaining.pop();
+        }
+    }
+}
+
 impl Graph {
     fn compatible(
         &self,
@@ -105,6 +172,12 @@ impl Graph {
             };
             if let Some(i) = params.iter().position(|p| p == expected) {
                 return args[i] == found;
+            }
+            if expected.starts_with("::")
+                && expected.contains('<')
+                && nested_binding(expected, found, params, args)
+            {
+                return true;
             }
             // Never substitute substrings, associated paths or ambiguous
             // nested names. Equal spelling alone does not bind a parameter.

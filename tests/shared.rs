@@ -958,3 +958,38 @@ fn generic_override_requires_the_actual_trait_arguments() {
         assert_eq!(rust.parses(), 2);
     }
 }
+
+#[test]
+fn nested_trait_arguments_keep_constructor_order_and_path_identity() {
+    for (actual, expected) in [
+        ("::std::result::Result<::std::vec::Vec<u8>,u16>", true),
+        ("::std::result::Result<::std::vec::Vec<u16>,u8>", false),
+        ("::std::result::Result<other::Vec<u8>,u16>", false),
+        ("::std::result::Result<::std::vec::Vec<T>,E>", false),
+    ] {
+        let (rt, rust, _) = setup();
+        let code = format!(
+            "pub mod api; struct S; impl api::Read<u8,u16> for S {{
+            fn read(&self)->{actual} {{loop{{}}}}
+        }}"
+        );
+        rt.apply(&[
+            saved("file:///demo/src/api.rs","pub trait Read<T,E> { fn read(&self)->::std::result::Result<::std::vec::Vec<T>, E>; }"),
+            saved(LIB,&code),
+        ]).unwrap();
+        let (p, h) = rust.connect("a", 65536).unwrap();
+        let view = Hosted::new(&h, "a", &|| 1, Some(&p));
+        let page = view.relations(
+            &view.query("nested", doc(1), None, 10),
+            &Cancellation::default(),
+        );
+        assert_eq!(
+            page.items.iter().any(|e| e.kind == RelationKind::Override),
+            expected,
+            "{actual}"
+        );
+        if !expected {
+            assert_eq!(page.status, Status::Partial);
+        }
+    }
+}
