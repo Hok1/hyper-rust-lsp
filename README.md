@@ -4,6 +4,12 @@
 
 Windows x64 的 index 和 query 共用 [Core 文件事实](docs/shared-rust.md)。默认内存运行。发布 CLI 不链接 SQLite。显式启用 sqlite 特性的源码构建可通过 --cache-dir 指定工程外的专用私有目录。--cache-stats 在 stderr 输出解析、磁盘命中与租约统计。
 
+### C2 授权清单
+
+宿主对已同步的授权域调用 `rust.bind_with_files(session.clone(), files, lease)`，files 实现 Core 的 WorkspaceFiles。使用返回的 Provider 和 Handle 配对查询，清单、权限或 revision 变化后重新绑定。见 [非驻留多 crate 测试](tests/manifest.rs)。
+
+遍历完整清单时先记录规范路径，读取 Cargo.toml 和请求文档，再按模块关系读取可达文件。查询结束后释放视图。驻留内容走 Core facts。对仅存在于清单、没有 Session 票据的文本，按同样的提取租约临时分析，不向 Runtime 写 Saved。多次查询可能重复分析这些文件。可达文本总量仍受宿主输入租约约束，未能覆盖时不得视为全工程完整。
+
 ## 构建与验证
 
 本地验证使用 Rust 1.97.1、edition 2024。在本仓根目录执行。首次环境需要预先通过 `cargo fetch --locked` 准备开发依赖。不要在被分析项目或夹具目录运行 Cargo。

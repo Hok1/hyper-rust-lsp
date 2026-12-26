@@ -188,12 +188,14 @@ fn join(base: &str, name: &str) -> String {
     parts.join("/")
 }
 type Files = Map<String, std::sync::Arc<str>>;
+type SourceReader<'a> = dyn Fn(&str) -> hyper_lsp_core::Result<Arc<str>> + Sync + 'a;
 #[derive(Clone, Copy)]
 enum Reuse<'a> {
     Local(Option<&'a Index>),
     Shared(
         &'a core::shared::Connection,
         &'a hyper_lsp_core::Cancellation,
+        &'a SourceReader<'a>,
     ),
 }
 
@@ -453,10 +455,16 @@ impl Index {
             return Ok(());
         }
         let part = match previous {
-            Reuse::Local(index) => self.prepare(files, file, module, base, index),
-            Reuse::Shared(source, c) => source
-                .leaf(self, files, file, module, base, c)?
-                .unwrap_or_else(|| self.prepare(files, file, module, base, None)),
+            Reuse::Local(index) => self.prepare(files, file, module, base, index, &files[file]),
+            Reuse::Shared(source, c, read) => {
+                if c.cancelled() {
+                    return Err(hyper_lsp_core::Error::Cancelled);
+                }
+                let text = read(file)?;
+                source
+                    .leaf(self, files, (file, &text), module, base, c)?
+                    .unwrap_or_else(|| self.prepare(files, file, module, base, None, &text))
+            }
         };
         self.incomplete |= part.incomplete;
         self.pending_modules |= part.pending_modules;
@@ -519,7 +527,10 @@ impl Index {
                 let group = move |lane: &[&(String, String, String)]| {
                     lane.iter()
                         .map(|(path, sub, dir)| {
-                            (path.to_string(), index.prepare(files, path, sub, dir, None))
+                            (
+                                path.to_string(),
+                                index.prepare(files, path, sub, dir, None, &files[path]),
+                            )
                         })
                         .collect::<Map<_, _>>()
                 };
@@ -554,8 +565,8 @@ impl Index {
         module: &str,
         base: &str,
         previous: Option<&Index>,
+        text: &Arc<str>,
     ) -> Arc<Index> {
-        let text = &files[file];
         previous
             .and_then(|idx| idx.parts.get(file))
             .filter(|old| {
@@ -611,7 +622,7 @@ impl Index {
             })
     }
     fn parse(&mut self, files: &Files, file: &str, module: &str, base: &str) {
-        let text = &files[file];
+        let text = self.source.as_deref().expect("source set before parsing");
         if let Some(counter) = &self.features.counter {
             counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
