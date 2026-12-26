@@ -287,3 +287,48 @@ fn format_call_separators_preserves_nested_syntax_and_is_idempotent() {
         }
     }
 }
+
+#[test]
+fn child_completion_uses_only_the_unique_visible_import() {
+    for (imports, expected) in [
+        ("use super::*;", true),
+        ("", false),
+        ("use super::*; use remote::*;", false),
+        ("#[cfg(unknown)] use super::*;", false),
+        ("use super::*; pub fn collect_rows(){}", true),
+    ] {
+        let source = format!("fn collect_rows(){{}} mod child {{ {imports}\nfn f(){{col();}} }}");
+        let (_rt, rust) = setup(&source);
+        let (p, h) = rust.connect("a", 65536).unwrap();
+        let e = Editor::new(&h, "a", &|| 1, Some(&p));
+        let page = e.run(
+            e.query(
+                "c",
+                doc(),
+                Action::Completion {
+                    position: pos(10),
+                    trigger: None,
+                },
+                10,
+            ),
+            &Cancellation::default(),
+        );
+        assert_eq!(page.status, Status::Partial);
+        let hits: Vec<_> = page
+            .items
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Completion {
+                    label,
+                    qualified_name,
+                    ..
+                } if label == "collect_rows" => Some(qualified_name),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(hits.len(), usize::from(expected), "{imports}");
+        if imports.contains("fn collect_rows") {
+            assert!(hits[0].contains("::child::"));
+        }
+    }
+}
