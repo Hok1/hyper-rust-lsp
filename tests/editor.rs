@@ -221,3 +221,36 @@ fn completion_pages_filter_private_names_and_replace_prefix() {
     assert_eq!(names, ["adapt", "add"]);
     assert_eq!(rust.parses(), 2);
 }
+
+#[test]
+fn format_preserves_unselected_text_macros_and_strings() {
+    let code = "fn f(){let before=1;\r\nlet item=\"x=y\"; m!(a=b);\r\nlet after=2;}";
+    let (_rt, rust) = setup(code);
+    let (p, h) = rust.connect("a", 65536).unwrap();
+    let e = Editor::new(&h, "a", &|| 1, Some(&p));
+    let selection = Some(Range {
+        start: pos(0),
+        end: pos(23),
+    });
+    let page = e.run(
+        e.query(
+            "f",
+            doc(),
+            Action::Format {
+                selection,
+                newline: "\r\n".into(),
+                style: "default".into(),
+            },
+            10,
+        ),
+        &Cancellation::default(),
+    );
+    assert_eq!(page.status, Status::Ok);
+    let [Entry::Format { edits, .. }] = page.items.as_slice() else {
+        panic!("expected format edits")
+    };
+    assert_eq!(
+        apply_edits(code, edits).unwrap(),
+        code.replace("item=", "item = ")
+    );
+}

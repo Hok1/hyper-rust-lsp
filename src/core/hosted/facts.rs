@@ -10,6 +10,7 @@ pub(in crate::core) struct Packet {
     pub(super) children: Option<Vec<String>>,
     rows: Vec<Row>,
     calls: Vec<Call>,
+    pub(in crate::core) assignments: Vec<usize>,
     pub(in crate::core) syntax: Option<(usize, usize, Option<usize>)>,
     graph: links::Graph,
     gap: bool,
@@ -153,6 +154,7 @@ pub(in crate::core) fn extract(
         check(c)?;
         let packet = Packet {
             calls: calls.0,
+            assignments: calls.1,
             syntax,
             children,
             rows: model.rows.into_iter().map(Row).collect(),
@@ -195,7 +197,7 @@ struct Call {
     commas: Vec<usize>,
 }
 #[derive(Default)]
-struct Calls(Vec<Call>);
+struct Calls(Vec<Call>, Vec<usize>);
 impl Calls {
     fn record(
         &mut self,
@@ -217,6 +219,16 @@ impl Calls {
     }
 }
 impl<'a> Visit<'a> for Calls {
+    fn visit_local(&mut self, local: &'a syn::Local) {
+        if let Some(init) = &local.init {
+            self.1.push(init.eq_token.span.byte_range().start);
+        }
+        syn::visit::visit_local(self, local)
+    }
+    fn visit_expr_assign(&mut self, expr: &'a syn::ExprAssign) {
+        self.1.push(expr.eq_token.span.byte_range().start);
+        syn::visit::visit_expr_assign(self, expr)
+    }
     fn visit_expr_call(&mut self, e: &'a syn::ExprCall) {
         let name = match e.func.as_ref() {
             syn::Expr::Path(p) => p.path.segments.last().map(|s| &s.ident),
