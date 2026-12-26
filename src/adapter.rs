@@ -8,7 +8,7 @@ pub struct Provider {
     root: String,
     workspace: String,
     files: Files,
-    index: Arc<Index>,
+    pub(super) index: Arc<Index>,
     sessions: Map<String, Snapshot>,
 }
 pub fn create_provider(
