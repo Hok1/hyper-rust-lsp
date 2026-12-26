@@ -732,3 +732,28 @@ mod slow { pub fn render(){} }
         assert_eq!(page["complete"], true);
     }
 }
+
+#[test]
+fn long_local_alias_chain_keeps_the_terminal_definition() {
+    let mut code = String::from("fn real(){}\nuse real as f0;\n");
+    for i in 1..=160 {
+        code.push_str(&format!("use f{} as f{i};\n", i - 1));
+    }
+    code.push_str("fn run(){f160();}");
+    let mut input = files();
+    input[5].1 = &code;
+    let p = create_provider("file:///pair", "W", input).unwrap();
+    let r = p.query(&query("definition", 162, 10));
+    assert_eq!(r["items"][0]["name"], "real");
+    assert_eq!(r["complete"], true);
+}
+
+#[test]
+fn recursive_prefix_import_stays_partial() {
+    let mut input = files();
+    input[5].1 = "use bad::more as bad;\nfn main(){bad::call();}";
+    let p = create_provider("file:///pair", "W", input).unwrap();
+    let r = p.query(&query("definition", 1, 16));
+    assert_eq!(r["complete"], false);
+    assert_eq!(r["items"], json!([]));
+}
