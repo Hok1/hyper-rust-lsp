@@ -58,7 +58,7 @@ impl EditorProvider for RustProvider {
                 .shared
                 .as_ref()
                 .ok_or(Status::Unsupported)?
-                .load(&doc.uri, &snap.text, c)
+                .load(&q.session_id, &doc.uri, &snap.text, c)
                 .map_err(super::hosted::facts::status)?;
             if packet.syntax.is_some() {
                 return gap("invalid Rust syntax; no formatting edits");
@@ -73,7 +73,7 @@ impl EditorProvider for RustProvider {
                 .shared
                 .as_ref()
                 .ok_or(Status::Unsupported)?
-                .load(&doc.uri, &snap.text, c)
+                .load(&q.session_id, &doc.uri, &snap.text, c)
                 .map_err(super::hosted::facts::status)?;
             let mut batch = Batch::default();
             if matches!(q.action, Action::Diagnostics(_)) {
@@ -144,7 +144,7 @@ impl EditorProvider for RustProvider {
                     .shared
                     .as_ref()
                     .ok_or(Status::Unsupported)?
-                    .load(&doc.uri, &snap.text, c)
+                    .load(&q.session_id, &doc.uri, &snap.text, c)
                     .map_err(super::hosted::facts::status)?;
                 let Some((offset, n, method)) = packet.call(i) else {
                     return gap("no proven Rust call at cursor");
@@ -199,7 +199,7 @@ impl EditorProvider for RustProvider {
             .shared
             .as_ref()
             .ok_or(Status::Unsupported)?
-            .load(&hit.uri, &target.text, c)
+            .load(&q.session_id, &hit.uri, &target.text, c)
             .map_err(super::hosted::facts::status)?;
         let Some(row) = packet.declarations().find(|r| r.selection == hit.range) else {
             return gap("declaration not available");

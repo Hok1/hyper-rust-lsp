@@ -118,7 +118,7 @@ impl RustProvider {
         let mut files = Files::new();
         let mut left = b.capacity;
         let mut document_seen = r.document.is_none();
-        let manifest = self.shared.as_ref().is_some_and(|s| s.manifest);
+        let manifest = h.has_manifest();
         let mut deferred = std::collections::BTreeMap::new();
         let placeholder: Arc<str> = Arc::from("");
         let mut accept = |uri: &str| -> Result<()> {
@@ -138,6 +138,7 @@ impl RustProvider {
                 return Err(Error::Denied);
             }
             if manifest
+                && self.shared.is_some()
                 && uri.ends_with(".rs")
                 && !r.document.as_ref().is_some_and(|d| d.uri == uri)
             {
@@ -195,7 +196,7 @@ impl RustProvider {
                     .ok_or(Error::BudgetExceeded)?;
                 Ok(snap.text)
             };
-            let index = connection.index(&files, &b.engine.features, c, &read)?;
+            let index = connection.index(&r.session_id, &files, &b.engine.features, c, &read)?;
             if manifest {
                 for (path, part) in &index.parts {
                     if let Some(text) = &part.source {

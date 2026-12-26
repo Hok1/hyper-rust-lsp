@@ -134,7 +134,7 @@ impl HostedProvider for RustProvider {
         if let Some(shared) = &self.shared {
             model.append(
                 shared
-                    .load(&s.document.uri, &snap.text, c)
+                    .load(&s.session_id, &s.document.uri, &snap.text, c)
                     .map_err(facts::status)?,
                 &s.document,
             );

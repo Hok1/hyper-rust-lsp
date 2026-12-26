@@ -274,7 +274,7 @@ pub(super) fn relations(
     let files = if let Some(shared) = &p.shared {
         crate::bounded::walk(cap, cap, read, |path, _, text| {
             let uri = root.join(path).map_err(|_| Error::Invalid)?.to_string();
-            let mut packet = shared.load(&uri, text, c)?;
+            let mut packet = shared.load(&s.session_id, &uri, text, c)?;
             let children = packet.children.take().ok_or(Error::Unavailable)?;
             model.append(packet, &docs.lock().map_err(|_| Error::Unavailable)?[path]);
             Ok(children)
