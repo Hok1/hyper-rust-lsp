@@ -79,4 +79,6 @@ Core 宿主调用 `hyper_rust_lsp::core::create_provider(host, root)`，传入 `
 
 宿主持有 SharedRust::connect 或 bind 的 Provider 和 Handle，通过 Core Editor::new 与 Editor::run 提交请求。Hover 和 SignatureHelp 只使用 H1 唯一精确目标，按 URI 和声明选区读取同一版本的签名。参数提示按已解析调用中的顶层分隔符计算。未知 cfg、竞争或未闭合调用不猜签名。宿主展示前检查代次和 revalidate。独立 H1 和 stdio 保留原接口。见 [编辑查询回归](tests/editor.rs)。
 
+内置 default 格式化仅调整赋值和调用实参分隔符的水平空白。保留宏体、字符串、换行、尾逗号与选区外文本，不启动 rustfmt。
+
 文件、受影响文件和项目语法诊断按文件返回首个 syn 解析错误。项目模式要求绑定完整授权清单，按清单顺序分页扫描所有已授权的 .rs 文件，包括未挂载模块。宿主需读取到最后一页，缺少类型检查时始终为 Partial，不清空完整问题集。仅对相邻 let 且插入分号后全文件能通过语法解析的情况提供同文件修复。诊断 ID 和范围须同时匹配，应用前由宿主再次验证原文与版本。

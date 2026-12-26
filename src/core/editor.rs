@@ -61,12 +61,15 @@ impl EditorProvider for RustProvider {
                 .shared
                 .as_ref()
                 .ok_or(Status::Unsupported)?
-                .load(&q.session_id, &doc.uri, &snap.text, c)
+                .spacing(&q.session_id, &doc.uri, c)
                 .map_err(super::hosted::facts::status)?;
             if packet.syntax.is_some() {
                 return gap("invalid Rust syntax; no formatting edits");
             }
-            return format_assignments(&snap.text, *selection, packet.assignments, c);
+            let offsets = packet
+                .spacing_offsets()
+                .map_err(super::hosted::facts::status)?;
+            return format_spacing(&snap.text, *selection, offsets, c);
         }
         if matches!(
             q.action,
@@ -305,9 +308,9 @@ fn complete(
     Ok(out)
 }
 
-// Built-in whitespace rule. Only syn assignment tokens, never text inside
+// Built-in whitespace rule. Only syn assignment and call separator tokens, never text inside
 // strings, comments, macro arguments or tokens outside the selected range.
-fn format_assignments(
+fn format_spacing(
     text: &str,
     selection: Option<Range>,
     mut offsets: Vec<usize>,
@@ -323,6 +326,7 @@ fn format_assignments(
     };
     let mut edits = Vec::new();
     offsets.sort_unstable();
+    offsets.dedup();
     let mut previous = 0;
     let mut pos = Position {
         line: 0,
@@ -344,9 +348,11 @@ fn format_assignments(
         if c.cancelled() {
             return Err(Status::Cancelled);
         }
-        if text.as_bytes().get(i) != Some(&b'=') {
-            return Err(Status::Error);
-        }
+        let replacement = match text.as_bytes().get(i) {
+            Some(b'=') => " = ",
+            Some(b',') => ", ",
+            _ => return Err(Status::Error),
+        };
         let before = text[..i].trim_end_matches([' ', '\t']);
         let after = text[i + 1..].trim_start_matches([' ', '\t']);
         let start = before.len();
@@ -355,7 +361,8 @@ fn format_assignments(
             || end > hi
             || before.ends_with(['\r', '\n'])
             || after.starts_with(['\r', '\n'])
-            || text[start..end] == *" = "
+            || after.starts_with(')')
+            || text[start..end] == *replacement
         {
             continue;
         }
@@ -366,7 +373,7 @@ fn format_assignments(
         edits.push(Edit {
             range,
             expected: text[start..end].into(),
-            insert: " = ".into(),
+            insert: replacement.into(),
         });
     }
     Ok(Batch {

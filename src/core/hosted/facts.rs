@@ -10,7 +10,7 @@ pub(in crate::core) struct Packet {
     pub(super) children: Option<Vec<String>>,
     rows: Vec<Row>,
     calls: Vec<Call>,
-    pub(in crate::core) assignments: Vec<usize>,
+    assignments: Vec<usize>,
     pub(in crate::core) syntax: Option<(usize, usize, Option<usize>)>,
     graph: links::Graph,
     gap: bool,
@@ -240,6 +240,24 @@ impl<'a> Visit<'a> for Calls {
     fn visit_expr_method_call(&mut self, e: &'a syn::ExprMethodCall) {
         self.record(true, Some(&e.method), &e.paren_token, &e.args);
         syn::visit::visit_expr_method_call(self, e);
+    }
+}
+// Decode only syntax and token positions when formatting.
+#[derive(Deserialize)]
+pub(in crate::core) struct Spacing {
+    pub(in crate::core) syntax: Option<(usize, usize, Option<usize>)>,
+    calls: Vec<Call>,
+    assignments: Vec<usize>,
+}
+impl Spacing {
+    pub(in crate::core) fn spacing_offsets(self) -> CoreResult<Vec<usize>> {
+        let mut offsets = self.assignments;
+        for call in self.calls {
+            for end in call.commas {
+                offsets.push(end.checked_sub(1).ok_or(Error::Invalid)?);
+            }
+        }
+        Ok(offsets)
     }
 }
 impl Packet {
