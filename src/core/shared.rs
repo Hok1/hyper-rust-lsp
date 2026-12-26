@@ -146,6 +146,12 @@ impl SharedRust {
     }
 }
 impl Connection {
+    fn temporary_lease(&self, text: &str) -> Result<Lease> {
+        if text.len().saturating_mul(128).saturating_add(4096) > self.working_bytes {
+            return Err(Error::BudgetExceeded);
+        }
+        self.session.reserve(self.working_bytes)
+    }
     pub(super) fn load(&self, uri: &str, text: &str, c: &Cancellation) -> Result<Packet> {
         self.read::<Option<Packet>>(uri, text, c, |_, hosted| hosted)?
             .ok_or(Error::BudgetExceeded)?
@@ -174,10 +180,7 @@ impl Connection {
                 let file = percent_encoding::percent_decode_str(path)
                     .decode_utf8()
                     .map_err(|_| Error::Invalid)?;
-                if text.len().saturating_mul(128).saturating_add(4096) > self.working_bytes {
-                    return Err(Error::BudgetExceeded);
-                }
-                _lease = self.session.reserve(self.working_bytes)?;
+                _lease = self.temporary_lease(text)?;
                 temporary = hosted::extract(
                     &self.session.handle().workspace,
                     &file,
@@ -239,11 +242,6 @@ impl Connection {
         if c.cancelled() {
             return Err(Error::Cancelled);
         }
-        // A root library's target selection cannot be applied to another
-        // package or its binary. Retain the original parser in that case.
-        if context.configured_target != context.features.target.is_some() {
-            return Ok(None);
-        }
         let uri = if file
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"/_.-".contains(&b))
@@ -255,6 +253,23 @@ impl Connection {
                 .map_err(|_| Error::Invalid)?
                 .into()
         };
+        // Manifest-only files have no Core facts ticket. Bind the H1 leaf
+        // directly, without building an unused Hosted graph or encoding JSON.
+        if self.manifest {
+            match self.session.view(&self.spec, &uri) {
+                Err(Error::Missing) => {
+                    let _lease = self.temporary_lease(text)?;
+                    return Ok(Some(context.prepare(files, file, module, base, None, text)));
+                }
+                Err(e) => return Err(e),
+                Ok(_) => {}
+            }
+        }
+        // A root library's target selection cannot be applied to another
+        // package or its binary. Retain the original parser in that case.
+        if context.configured_target != context.features.target.is_some() {
+            return Ok(None);
+        }
         let Some(mut part) = self.read::<Option<Index>>(&uri, text, c, |nav, _| nav)? else {
             return Ok(None);
         };
