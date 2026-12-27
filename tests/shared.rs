@@ -1516,8 +1516,30 @@ fn explicit_sibling_call_requires_a_closed_public_binding() {
     let (p, h) = rust.connect("a", 65536).unwrap();
     for (root, body, decl, missing, expected) in [
         (plain, code, public, true, true),
-        (plain, code, "fn save(a:u8,b:u8){}", true, true),
-        (plain, code, "#[replace] pub fn save(a:u8,b:u8){}", false, true),
+        (plain, code, "fn save(a:u8,b:u8){}", true, false),
+        (
+            plain,
+            code,
+            "#[replace] pub fn save(a:u8,b:u8){}",
+            false,
+            false,
+        ),
+        (plain, code, "pub(crate) fn save(a:u8,b:u8){}", true, true),
+        (plain, code, "pub(super) fn save(a:u8,b:u8){}", true, true),
+        (
+            plain,
+            code,
+            "#[cfg(windows)] pub fn save(a:u8,b:u8){}",
+            true,
+            true,
+        ),
+        (
+            pending,
+            "fn run(){wrap!(crate::journal::save(1,2));}",
+            public,
+            true,
+            false,
+        ),
         (pending, code, "fn save(a:u8,b:u8){}", true, false),
         (
             pending,
@@ -1599,7 +1621,6 @@ fn explicit_sibling_call_requires_a_closed_public_binding() {
         .unwrap();
         let col = body.find("save").unwrap() as u32;
         let (mut q, page) = definition(&p, &h, caller, 0, col);
-        if root==plain && decl!=public {eprintln!("CHECK {decl} direct={}",page.direct(&q).is_some());continue;}
         assert_eq!(
             page.direct(&q).is_some(),
             expected,
@@ -1622,7 +1643,7 @@ fn explicit_sibling_call_requires_a_closed_public_binding() {
         }
         let hit = page.direct(&q).unwrap();
         assert_eq!(hit.uri, target);
-        assert_eq!(hit.range.start, pos(7));
+        assert_eq!(hit.range.start, pos(decl.find("save").unwrap() as u32));
         assert!(
             matches!(hover.items.as_slice(),[Entry::Hover{source,..}] if source.document.uri==target && source.range==hit.range)
         );

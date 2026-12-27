@@ -1246,19 +1246,15 @@ impl Index {
         let Some(parent) = unique(root) else {
             return false;
         };
-        if unique(&caller.module).is_none()
-            || unique(&target.module).is_none()
-            || ![source_name, child]
+        unique(&caller.module).is_some()
+            && unique(&target.module).is_some()
+            && [source_name, child]
                 .iter()
                 .all(|n| parent.fields.children.iter().any(|v| v == n))
-        {
-            return false;
-        }
-        true
     }
 
     // Only after local_binding proved a unique resolution. Require a direct
-    // file-level function or a single unconditional import from its parent.
+    // local call, a proven sibling call, or one unconditional parent import.
     fn independent_function(&self, file: &str, text: &str, pos: &Value, d: &Symbol) -> bool {
         let part = &self.parts[file];
         if !part.configured_target
@@ -1283,14 +1279,13 @@ impl Index {
         }
         if d.file.as_ref() != file {
             let target = &self.parts[d.file.as_ref()];
-            if name=="save" {eprintln!("SIBLING target={} owner={} path={} call={} decl={} alias={} globs={} siblings={}",target.configured_target,owner==target.module,path==d.path,part.fields.sibling_calls.contains(&(row.start as usize)),target.fields.public_functions.contains(&d.start),self.relations().aliases.contains_key(&d.path),target.relations().globs.iter().any(|(scope,..)| scope==owner),self.unique_siblings(part,target));}
             return target.configured_target
                 && owner == target.module
                 && path == d.path
                 && part.fields.sibling_calls.contains(&(row.start as usize))
                 && target
                     .fields
-                    .public_functions
+                    .sibling_exports
                     .binary_search(&d.start)
                     .is_ok()
                 && !self.relations().aliases.contains_key(&d.path)
@@ -1547,7 +1542,16 @@ impl Index {
                     .iter()
                     .any(|range| range.contains(&i))
                     || part.refs.at(i).any(|(s, path)| {
-                        self.resolve_checked(path.to_owned()).1
+                        // Visibility and attribute checks also apply when the
+                        // workspace has no pending module to trigger the local proof.
+                        let inaccessible = matches!(defs, [d]
+                            if d.kind == Kind::Function && d.path == path && d.file.as_ref() != file
+                            && part.fields.sibling_calls.contains(&(s.start as usize))
+                            && self.parts.get(d.file.as_ref()).is_some_and(|target|
+                                self.unique_siblings(part,target)
+                                && target.fields.sibling_exports.binary_search(&d.start).is_err()));
+                        inaccessible
+                            || self.resolve_checked(path.to_owned()).1
                             || s.kind == Kind::Candidate
                             || (s.kind == Kind::Managed
                                 && !matches!(defs,[d] if d.kind==Kind::Inherent))

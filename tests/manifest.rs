@@ -517,7 +517,18 @@ fn public_snapshot() {
         let cache = std::env::current_dir()
             .unwrap()
             .join(format!("target/reopen-{package}"));
-        for pass in ["memory", "persist", "reopen"] {
+        for pass in ["memory", "persist", "reopen", "edit"] {
+            if pass=="edit" && !aaw {continue;}
+            let files = if pass=="edit" {
+                let mut updated=files.0.clone();
+                let key=format!("{ROOT}src/session_recovery.rs");
+                let before=&updated[&key];
+                let after=before.replacen("let key = Sha256::digest", "let key =\nSha256::digest",1);
+                assert_eq!(before.len(),after.len());
+                assert_ne!(before.as_ref(),after.as_str());
+                updated.insert(key,after.into());
+                Arc::new(Inventory(updated))
+            }else{files.clone()};
             if seed && pass!="persist"{continue}
             let budget = Arc::new(Budget::new(100_000_000));
             let rt = if pass == "memory" {
@@ -581,7 +592,7 @@ fn public_snapshot() {
                 if aaw && op==Operation::Definition {
                     assert_eq!(page.items.len(),1);
                     assert_eq!(page.items[0].uri,format!("{ROOT}src/session_recovery.rs"));
-                    assert_eq!(page.items[0].range.start,Position{line:40,character:7});
+                    assert_eq!(page.items[0].range.start,Position{line:if pass=="edit"{41}else{40},character:7});
                     assert_eq!(page.direct(&ask).is_some(),!seed);
                 }
                 if aaw && op==Operation::References {assert_eq!(page.status,Status::Partial);assert_eq!(page.items.len(),5);}
@@ -605,7 +616,7 @@ fn public_snapshot() {
                 println!("fact version {} seed={seed}",rust.analysis().version);
                 assert_eq!(rust.analysis().version,if seed {23}else{24});
                 if pass=="reopen"{assert_eq!(rust.parses(),0);}
-                else if aaw{assert_eq!(rust.parses(),223);}
+                else if pass=="edit"{assert_eq!(rust.parses(),1);}else if aaw{assert_eq!(rust.parses(),223);}
                 println!(
                     "cache {package} {pass} parses={} hits={} writes={}",
                     rust.parses(),
@@ -636,7 +647,7 @@ fn public_snapshot() {
                 ("clean", Action::Diagnostics(Scope::File)),
             ] {
                 let page = measure(key, &rust, &budget, || ask(act.clone()));
-                if key=="cross_hover" {assert!(matches!(page.items.as_slice(),[Entry::Hover{source,signature,..}] if source.document.uri==format!("{ROOT}src/session_recovery.rs") && source.range.start==Position{line:40,character:7} && signature.contains("fn save(")),"{:?}",page.items);}
+                if key=="cross_hover" {assert!(matches!(page.items.as_slice(),[Entry::Hover{source,signature,..}] if source.document.uri==format!("{ROOT}src/session_recovery.rs") && source.range.start==Position{line:if pass=="edit"{41}else{40},character:7} && signature.contains("fn save(")),"{:?}",page.items);}
                 if key=="cross_sig" {assert!(matches!(page.items.as_slice(),[Entry::SignatureHelp{active_parameter:Some(1),signatures,..}] if signatures[0].contains("owner: &SessionIdentity")),"{:?}",page.items);}
                 let summary = format!("{:?}", page.items);
                 println!(
