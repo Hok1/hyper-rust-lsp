@@ -1226,13 +1226,42 @@ impl Index {
         }
         paths
     }
+    // Both source files must be the unique, unconditional direct children
+    // of the same Cargo root. The original module list precedes cfg pruning.
+    fn unique_siblings(&self, caller: &Index, target: &Index) -> bool {
+        let Some((root, source_name)) = caller.module.split_once("::") else {
+            return false;
+        };
+        let Some((other, child)) = target.module.split_once("::") else {
+            return false;
+        };
+        if root != other || source_name == child {
+            return false;
+        }
+        let unique = |module: &str| {
+            let mut matches = self.parts.values().filter(|p| p.module == module);
+            let first = matches.next()?;
+            matches.next().is_none().then_some(first)
+        };
+        let Some(parent) = unique(root) else {
+            return false;
+        };
+        if unique(&caller.module).is_none()
+            || unique(&target.module).is_none()
+            || ![source_name, child]
+                .iter()
+                .all(|n| parent.fields.children.iter().any(|v| v == n))
+        {
+            return false;
+        }
+        true
+    }
+
     // Only after local_binding proved a unique resolution. Require a direct
     // file-level function or a single unconditional import from its parent.
     fn independent_function(&self, file: &str, text: &str, pos: &Value, d: &Symbol) -> bool {
         let part = &self.parts[file];
         if !part.configured_target
-            || part.pending_modules
-            || d.file.as_ref() != file
             || d.kind != Kind::Function
             || self.relations().conditional.contains(&d.path)
         {
@@ -1241,9 +1270,6 @@ impl Index {
         let Some((owner, name)) = d.path.rsplit_once("::") else {
             return false;
         };
-        if owner != part.module {
-            return false;
-        }
         let Some(offset) = self.offset_at(file, text, pos) else {
             return false;
         };
@@ -1253,6 +1279,28 @@ impl Index {
         if row.kind != Kind::Reference
             || text.get(row.start as usize..row.end as usize) != Some(name)
         {
+            return false;
+        }
+        if d.file.as_ref() != file {
+            let target = &self.parts[d.file.as_ref()];
+            return target.configured_target
+                && owner == target.module
+                && path == d.path
+                && part.fields.sibling_calls.contains(&(row.start as usize))
+                && target
+                    .fields
+                    .public_functions
+                    .binary_search(&d.start)
+                    .is_ok()
+                && !self.relations().aliases.contains_key(&d.path)
+                && !target
+                    .relations()
+                    .globs
+                    .iter()
+                    .any(|(scope, ..)| scope == owner)
+                && self.unique_siblings(part, target);
+        }
+        if part.pending_modules || owner != part.module {
             return false;
         }
         if path == d.path {
@@ -1384,20 +1432,7 @@ impl Index {
         if target.module != format!("{root}::{child}") || child == source_name {
             return false;
         }
-        let unique = |module: &str| {
-            let mut matches = self.parts.values().filter(|p| p.module == module);
-            let first = matches.next()?;
-            matches.next().is_none().then_some(first)
-        };
-        let Some(parent) = unique(root) else {
-            return false;
-        };
-        if unique(&caller.module).is_none()
-            || unique(&target.module).is_none()
-            || ![source_name, child]
-                .iter()
-                .all(|n| parent.fields.children.iter().any(|v| v == n))
-        {
+        if !self.unique_siblings(caller, target) {
             return false;
         }
         let owner = format!("{}::{name}", target.module);

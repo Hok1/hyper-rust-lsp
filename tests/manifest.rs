@@ -462,6 +462,8 @@ fn memory_manifest_reuses_only_reauthorized_matching_facts() {
 
 #[test]
 fn public_snapshot() {
+    let seed=std::env::var_os("SEED").is_some();
+    if seed {std::env::set_current_dir("..").unwrap();}
     use hyper_lsp_core::editor::{Action, Editor, Entry, Scope, apply_edits};
     use hyper_rust_lsp::core::TrustedLibraryTarget;
     use std::time::Instant;
@@ -516,6 +518,7 @@ fn public_snapshot() {
             .unwrap()
             .join(format!("target/reopen-{package}"));
         for pass in ["memory", "persist", "reopen"] {
+            if seed && pass!="persist"{continue}
             let budget = Arc::new(Budget::new(100_000_000));
             let rt = if pass == "memory" {
                 Runtime::new("w", ROOT, budget.clone())
@@ -574,6 +577,13 @@ fn public_snapshot() {
                 } else {
                     fetch()
                 };
+                if aaw && op==Operation::Definition {
+                    assert_eq!(page.items.len(),1);
+                    assert_eq!(page.items[0].uri,format!("{ROOT}src/session_recovery.rs"));
+                    assert_eq!(page.items[0].range.start,Position{line:40,character:7});
+                    assert_eq!(page.direct(&ask).is_some(),!seed);
+                }
+                if aaw && op==Operation::References {assert_eq!(page.status,Status::Partial);assert_eq!(page.items.len(),5);}
                 let hits: Vec<_> = page
                     .items
                     .iter()
@@ -591,6 +601,10 @@ fn public_snapshot() {
             }
             if pass != "memory" {
                 let st = rt.cache_stats().unwrap();
+                println!("fact version {} seed={seed}",rust.analysis().version);
+                assert_eq!(rust.analysis().version,if seed {23}else{24});
+                if pass=="reopen"{assert_eq!(rust.parses(),0);}
+                else if aaw{assert_eq!(rust.parses(),223);}
                 println!(
                     "cache {package} {pass} parses={} hits={} writes={}",
                     rust.parses(),
@@ -621,6 +635,8 @@ fn public_snapshot() {
                 ("clean", Action::Diagnostics(Scope::File)),
             ] {
                 let page = measure(key, &rust, &budget, || ask(act.clone()));
+                if key=="cross_hover" {assert!(matches!(page.items.as_slice(),[Entry::Hover{source,signature,..}] if source.document.uri==format!("{ROOT}src/session_recovery.rs") && source.range.start==Position{line:40,character:7} && signature.contains("fn save(")),"{:?}",page.items);}
+                if key=="cross_sig" {assert!(matches!(page.items.as_slice(),[Entry::SignatureHelp{active_parameter:Some(1),signatures,..}] if signatures[0].contains("owner: &SessionIdentity")),"{:?}",page.items);}
                 let summary = format!("{:?}", page.items);
                 println!(
                     "editor {key} {:?} {:?} {}",

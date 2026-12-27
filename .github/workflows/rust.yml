@@ -45,4 +45,15 @@ jobs:
       - run: rustc +stable --print cfg --target x86_64-pc-windows-msvc --test
       - run: cargo +stable fetch --locked
       - run: cargo +stable test --locked --offline --release --features sqlite --test shared -- --exact explicit_sibling_call_requires_a_closed_public_binding --nocapture
+      - uses: actions/checkout@v4
+        with:
+          ref: cc84b71d95f77b2f87caac81e5f4d9a451f11a83
+          path: prev
+          persist-credentials: false
+      - shell: pwsh
+        run: |
+          $env:SEED = "1"
+          $env:CARGO_TARGET_DIR = Join-Path $PWD 'target'
+          Copy-Item tests/manifest.rs prev/tests/manifest.rs
+          cargo +stable test --manifest-path prev/Cargo.toml --locked --offline --release --features sqlite --test manifest -- --exact public_snapshot --nocapture
       - run: cargo +stable test --locked --offline --release --features sqlite --test manifest -- --exact public_snapshot --nocapture
