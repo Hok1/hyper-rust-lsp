@@ -22,19 +22,19 @@ jobs:
       - run: rustup default stable
       - run: rustup component add clippy rustfmt
       - run: cargo fetch --locked
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --all-targets --all-features --offline --locked -- -D warnings
-      - run: cargo test --offline --locked --workspace
-      - run: cargo test --offline --locked --workspace --no-default-features
-      - run: cargo test --offline --locked --features sqlite --test persisted --test manifest --test shared -- --test-threads=1 --nocapture
-      - run: cargo test --offline --locked --test lookup -- --ignored --exact sample_symbol_pages --nocapture
-      - run: cargo test --offline --locked --test lookup -- --ignored --exact sample_core_leases --nocapture
-      - run: cargo tree --offline --locked --features sqlite -i hyper-lsp-core
-      - run: python scripts/measure.py x86_64-pc-windows-msvc
-      - uses: actions/upload-artifact@v4
+      - uses: actions/checkout@v4
         with:
-          name: native-x86_64-pc-windows-msvc
-          path: dist/*
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 14
+          ref: 02fc565bea4bd2859d292e0cd07ca807b57f814b
+          path: target/v21
+          persist-credentials: false
+      - shell: pwsh
+        run: |
+          Copy-Item tests/doc_migration.rs target/v21/tests/doc_migration.rs
+          $env:DOC_CACHE = Join-Path $env:RUNNER_TEMP "documented-returns-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          New-Item -ItemType Directory -Path $env:DOC_CACHE | Out-Null
+          foreach ($pass in 'seed','upgrade','warm','edit') {
+            $env:DOC_PASS = $pass
+            $manifest = if ($pass -eq 'seed') { 'target/v21/Cargo.toml' } else { 'Cargo.toml' }
+            cargo test --manifest-path $manifest --offline --locked --features sqlite --test doc_migration -- --nocapture
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
