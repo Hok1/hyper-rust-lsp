@@ -21,7 +21,6 @@ pub struct SharedRust {
 }
 pub(crate) struct Connection {
     host: Arc<dyn HostServices>,
-    pub(super) durable: bool,
     working_bytes: usize,
     session: Arc<Session>,
     pub(super) owns_session: bool,
@@ -166,10 +165,6 @@ impl SharedRust {
             counter: self.parses.clone(),
             owns_session,
             host: p.host.clone(),
-            #[cfg(all(windows, feature = "sqlite"))]
-            durable: self.runtime.cache_stats().is_ok(),
-            #[cfg(not(all(windows, feature = "sqlite")))]
-            durable: false,
             working_bytes: self.working_bytes,
             session,
             root: self.root.clone(),
@@ -299,23 +294,15 @@ impl Connection {
                 .map_err(|_| Error::Invalid)?
                 .into()
         };
-        // Memory-only runtimes cannot reuse transient facts. Bind the H1 leaf
-        // directly, without building an unused Hosted graph or encoding JSON.
-        if self.host.has_manifest() && !self.durable {
-            match self.session.view(&self.spec, &uri) {
-                Err(Error::Missing) => {
-                    let _lease =
-                        self.session
-                            .reserve(parser_workspace(text, self.working_bytes, c)?)?;
-                    return Ok(Some(context.prepare(files, file, module, base, None, text)));
-                }
-                Err(e) => return Err(e),
-                Ok(_) => {}
-            }
-        }
-        // A root library's target selection cannot be applied to another
-        // package or its binary. Retain the original parser in that case.
+        // An incompatible Cargo context must use the original source parser.
+        // Charge its scratch space even though we skipped joint extraction.
         if context.configured_target != library_projection(file, &context.features) {
+            if self.host.has_manifest() {
+                let _lease =
+                    self.session
+                        .reserve(parser_workspace(text, self.working_bytes, c)?)?;
+                return Ok(Some(context.prepare(files, file, module, base, None, text)));
+            }
             return Ok(None);
         }
         let projection: Option<Index> = match &input.analyzed {
