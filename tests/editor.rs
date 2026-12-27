@@ -521,3 +521,74 @@ fn fields_require_a_proven_local_receiver() {
         assert_eq!(rust.parses(), 1);
     }
 }
+
+#[test]
+fn explicit_module_fields_require_visible_authorized_unique_struct() {
+    let model =
+        "pub struct Model{pub name:u8,nasty:u8,pub(super) narrow:u8,#[cfg(other)] pub native:u8}";
+    for (module, api, body, valid) in [
+        ("mod api;", model, "fn f(x:&crate::api::Model){x.na}", true),
+        (
+            "mod api;",
+            model,
+            "fn f(){let x:self::api::Model=make();x.na}",
+            true,
+        ),
+        (
+            "mod api;",
+            model,
+            "fn f(x:crate::api::Model){let x=other();x.na}",
+            false,
+        ),
+        ("mod api;", model, "fn f(x:other::Model){x.na}", false),
+        (
+            "mod api;",
+            "struct Model{pub name:u8}",
+            "fn f(x:crate::api::Model){x.na}",
+            false,
+        ),
+        (
+            "mod api;",
+            "pub struct Model{pub name:u8} pub struct Model{pub nasty:u8}",
+            "fn f(x:crate::api::Model){x.na}",
+            false,
+        ),
+        (
+            "#[cfg(other)] mod api;",
+            model,
+            "fn f(x:crate::api::Model){x.na}",
+            false,
+        ),
+        ("", model, "fn f(x:crate::api::Model){x.na}", false),
+    ] {
+        let (rt, rust) = setup(&format!("{module} struct Model{{nasty:u8}}\n{body}"));
+        rt.apply(&[saved(API, api)]).unwrap();
+        let (p, h) = rust.connect("a", 65536).unwrap();
+        let e = Editor::new(&h, "a", &|| 1, Some(&p));
+        let query = || {
+            e.query(
+                "fields",
+                doc(),
+                Action::Completion {
+                    position: pos((body.find(".na").unwrap() + 3) as u32),
+                    trigger: None,
+                },
+                10,
+            )
+        };
+        let page = e.run(query(), &Cancellation::default());
+        assert_eq!(page.status, Status::Partial);
+        if valid {
+            let [Entry::Completion { label, replace, .. }] = page.items.as_slice() else {
+                panic!("{body}")
+            };
+            assert_eq!(label, "name");
+            assert_eq!(replace.expected, "na");
+            let ticket = query();
+            rt.revoke();
+            assert!(e.run(ticket, &Cancellation::default()).items.is_empty());
+        } else {
+            assert!(page.items.is_empty(), "{body}");
+        }
+    }
+}
