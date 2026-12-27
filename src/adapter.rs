@@ -414,7 +414,35 @@ impl Provider {
             return empty(q, "stale");
         }
         let (files, index) = snap.map_or((&self.files, &self.index), |s| (&s.files, &s.index));
-        let mut defs = index.lookup(files, file, q);
+        let limit = q["limit"].as_u64().unwrap_or(50).clamp(1, 200) as usize;
+        let prefix = || {
+            let mut key = q.clone();
+            let fields = key.as_object_mut().unwrap();
+            fields.remove("cursor");
+            fields.remove("requestId");
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            let mut h = DefaultHasher::new();
+            (self.epoch, key).hash(&mut h);
+            format!("{:x}.", h.finish())
+        };
+        let offset = if q["cursor"].is_null() {
+            0
+        } else {
+            let Some(n) = q["cursor"]
+                .as_str()
+                .and_then(|s| s.strip_prefix(&prefix()))
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|n| *n > 0 && n.is_multiple_of(limit))
+            else {
+                return empty(q, "stale");
+            };
+            n
+        };
+        let symbols = matches!(
+            q["operation"].as_str(),
+            Some("workspaceSymbol" | "documentSymbol")
+        );
+        let mut defs = index.lookup(files, file, q, offset, limit + 1);
         let mut origin = self;
         let mut sources = files;
         let mut locations = index;
@@ -464,36 +492,16 @@ impl Provider {
                     .conditional_impls
                     .contains(&d.start)
         };
-        let limit = q["limit"].as_u64().unwrap_or(50).clamp(1, 200) as usize;
-        let prefix = if defs.len() > limit || !q["cursor"].is_null() {
-            let mut key = q.clone();
-            let fields = key.as_object_mut().unwrap();
-            fields.remove("cursor");
-            fields.remove("requestId");
-            use std::hash::{DefaultHasher, Hash, Hasher};
-            let mut h = DefaultHasher::new();
-            (self.epoch, key).hash(&mut h);
-            format!("{:x}.", h.finish())
-        } else {
-            String::new()
-        };
-        let offset = if q["cursor"].is_null() {
-            0
-        } else {
-            let Some(n) = q["cursor"]
-                .as_str()
-                .and_then(|s| s.strip_prefix(&prefix))
-                .and_then(|s| s.parse::<usize>().ok())
-                .filter(|n| *n < defs.len() && *n > 0 && n.is_multiple_of(limit))
-            else {
-                return empty(q, "stale");
-            };
-            n
-        };
-        let next = (offset + limit < defs.len()).then(|| format!("{prefix}{}", offset + limit));
+        // Symbol queries already skipped the cursor prefix while borrowing
+        // declarations. Other operations need the full set for ambiguity checks.
+        let skip = if symbols { 0 } else { offset };
+        if offset > 0 && skip >= defs.len() {
+            return empty(q, "stale");
+        }
+        let next = (defs.len() - skip > limit).then(|| format!("{}{}", prefix(), offset + limit));
         let items: Vec<_> = defs
             .iter()
-            .skip(offset)
+            .skip(skip)
             .take(limit)
             .map(|d| {
                 let confidence=if ambiguous||conditional_impl(d){"inferred"}else{"exact"};
