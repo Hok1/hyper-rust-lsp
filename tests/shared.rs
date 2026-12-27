@@ -1516,6 +1516,27 @@ fn explicit_sibling_call_requires_a_closed_public_binding() {
     let (p, h) = rust.connect("a", 65536).unwrap();
     for (root, body, decl, missing, expected) in [
         (plain, code, public, true, true),
+        (
+            plain,
+            code,
+            "#[inline] pub fn save(a:u8,b:u8){}",
+            true,
+            true,
+        ),
+        (
+            plain,
+            code,
+            "#![allow(dead_code)] pub fn save(a:u8,b:u8){}",
+            true,
+            true,
+        ),
+        (
+            plain,
+            "#[allow(dead_code)] fn run(){crate::journal::save(1,2);}",
+            "fn save(a:u8,b:u8){}",
+            true,
+            false,
+        ),
         (plain, code, "fn save(a:u8,b:u8){}", true, false),
         (
             plain,
