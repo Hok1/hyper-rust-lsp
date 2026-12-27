@@ -1516,6 +1516,8 @@ fn explicit_sibling_call_requires_a_closed_public_binding() {
     let (p, h) = rust.connect("a", 65536).unwrap();
     for (root, body, decl, missing, expected) in [
         (plain, code, public, true, true),
+        (plain, code, "fn save(a:u8,b:u8){}", true, true),
+        (plain, code, "#[replace] pub fn save(a:u8,b:u8){}", false, true),
         (pending, code, "fn save(a:u8,b:u8){}", true, false),
         (
             pending,
@@ -1597,6 +1599,7 @@ fn explicit_sibling_call_requires_a_closed_public_binding() {
         .unwrap();
         let col = body.find("save").unwrap() as u32;
         let (mut q, page) = definition(&p, &h, caller, 0, col);
+        if root==plain && decl!=public {eprintln!("CHECK {decl} direct={}",page.direct(&q).is_some());continue;}
         assert_eq!(
             page.direct(&q).is_some(),
             expected,

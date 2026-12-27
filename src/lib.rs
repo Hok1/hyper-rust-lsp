@@ -1283,6 +1283,7 @@ impl Index {
         }
         if d.file.as_ref() != file {
             let target = &self.parts[d.file.as_ref()];
+            if name=="save" {eprintln!("SIBLING target={} owner={} path={} call={} decl={} alias={} globs={} siblings={}",target.configured_target,owner==target.module,path==d.path,part.fields.sibling_calls.contains(&(row.start as usize)),target.fields.public_functions.contains(&d.start),self.relations().aliases.contains_key(&d.path),target.relations().globs.iter().any(|(scope,..)| scope==owner),self.unique_siblings(part,target));}
             return target.configured_target
                 && owner == target.module
                 && path == d.path

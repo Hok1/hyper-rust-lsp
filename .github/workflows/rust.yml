@@ -53,7 +53,7 @@ jobs:
       - shell: pwsh
         run: |
           $env:SEED = "1"
-          $env:CARGO_TARGET_DIR = Join-Path $PWD 'target'
+          $env:CARGO_TARGET_DIR = Join-Path $PWD 'target-seed'
           Copy-Item tests/manifest.rs prev/tests/manifest.rs
           cargo +stable test --manifest-path prev/Cargo.toml --locked --offline --release --features sqlite --test manifest -- --exact public_snapshot --nocapture
       - run: cargo +stable test --locked --offline --release --features sqlite --test manifest -- --exact public_snapshot --nocapture

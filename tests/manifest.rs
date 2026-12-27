@@ -543,6 +543,7 @@ fn public_snapshot() {
                 }],
             )
             .unwrap();
+            assert_eq!(rust.analysis().version, if seed {23}else{24});
             let session = rt.session("a").unwrap();
             let bind = || {
                 rust.bind_with_files(session.clone(), files.clone(), 16_000_000)
