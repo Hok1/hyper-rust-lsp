@@ -1094,3 +1094,49 @@ fn inner_cfg_or_computed_docs_still_block_return_diagnostics() {
         assert!(page.items.is_empty());
     }
 }
+
+#[test]
+fn closure_receivers_shadow_outer_fields_and_methods_only_in_their_body() {
+    let code = "mod api;
+struct Outer { value: u8 }
+impl Outer { fn read(&self) {} }
+fn run(x: &Outer) {
+    let typed = |x: &crate::api::Inner| { x.read(); x.value };
+    let capture = || { x.read(); x.value };
+    let inferred = |x| { x.read(); x.value };
+    let destructure = |(x, _)| { x.read(); x.value };
+    x.read(); sink(x.value);
+}";
+    let (rt, rust) = setup(code);
+    rt.apply(&[saved(
+        API,
+        "pub struct Inner { pub value: u16 }\nimpl Inner { pub fn read(&self) {} }",
+    )])
+    .unwrap();
+    let (p, h) = rust.connect("a", 65536).unwrap();
+    let editor = Editor::new(&h, "a", &|| 1, Some(&p));
+    let c = Cancellation::default();
+    for (line, target) in [
+        (4, Some(API)),
+        (5, Some(LIB)),
+        (6, None),
+        (7, None),
+        (8, Some(LIB)),
+    ] {
+        let row = code.lines().nth(line).unwrap();
+        for name in ["read", "value"] {
+            let offset = row.find(name).unwrap();
+            let at = Position {
+                line: line as u32,
+                character: offset as u32,
+            };
+            let page = editor.run(editor.query("h", doc(), Action::Hover(at), 10), &c);
+            let uri = match page.items.as_slice() {
+                [Entry::Hover { source, .. }] => Some(source.document.uri.as_str()),
+                [] => None,
+                _ => panic!("unexpected hover"),
+            };
+            assert_eq!(uri, target, "{line} {name}");
+        }
+    }
+}
