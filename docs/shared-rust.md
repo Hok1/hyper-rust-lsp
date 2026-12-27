@@ -74,3 +74,5 @@ Rust facts v14 record byte offsets for direct typed receivers and unconditional 
 Rust facts v15 add unconditional module names and offsets for explicitly qualified direct child receivers and exported fields. Resolve against the currently authorized Cargo graph at query time.
 
 Rust facts v16 cache a completion-only projection for an unfinished field in an otherwise parseable document. The original parse and one recovery attempt count separately. Paging reuses the projection. Invalid syntax stays incomplete.
+
+Rust facts v17 record same-crate field visibility for explicit child paths. The receiver still requires a unique declaration in the authorized module graph. An unconditional grouped import of both Serde derives and a recognized derive list can establish the narrow rename_all camelCase case. Ambiguous imports, local serde modules, unknown attributes and conditional fields do not establish this proof. No macro expansion or wire-name substitution is performed. This is Partial completion evidence only.

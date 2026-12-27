@@ -17,7 +17,7 @@ impl EditorProvider for RustProvider {
             language: "rust".into(),
             major: 1,
             config: serde_json::to_string(&self.target).expect("serializable target"),
-            index_version: 16,
+            index_version: 17,
             operations: if self.shared.is_some() {
                 vec![
                     Kind::Completion,
@@ -391,11 +391,11 @@ fn complete(
         };
         if types.next().is_some()
             || d.kind != crate::Kind::Struct
-            || target.fields.exported.binary_search(&d.start).is_err()
+            || target.fields.crate_fields.binary_search(&d.start).is_err()
         {
             return gap("unproven receiver type");
         }
-        Some((d, &target.fields.exported))
+        Some((d, &target.fields.crate_fields))
     } else {
         None
     };
