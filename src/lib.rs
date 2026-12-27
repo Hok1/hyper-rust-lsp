@@ -728,9 +728,25 @@ impl Index {
             match item {
                 Item::Struct(s) => {
                     self.add(module, &s.ident, Kind::Struct);
+                    let unresolved = |attrs: &[syn::Attribute]| {
+                        attrs
+                            .iter()
+                            .any(|a| a.path().is_ident("cfg") || a.path().is_ident("cfg_attr"))
+                    };
+                    if unresolved(&s.attrs) {
+                        self.relations_mut()
+                            .conditional
+                            .insert(format!("{module}::{}", s.ident));
+                    }
                     for f in &s.fields {
                         if let Some(id) = &f.ident {
-                            self.add(&format!("{module}::{}::#field", s.ident), id, Kind::Field)
+                            let owner = format!("{module}::{}::#field", s.ident);
+                            if unresolved(&f.attrs) {
+                                self.relations_mut()
+                                    .conditional
+                                    .insert(format!("{owner}::{id}"));
+                            }
+                            self.add(&owner, id, Kind::Field)
                         }
                     }
                 }

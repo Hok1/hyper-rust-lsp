@@ -145,7 +145,7 @@ fn check_returns(ast: &syn::File, c: &Cancellation) -> Checked<Vec<ReturnMismatc
     Ok(problems)
 }
 
-// v18 stores the start of the Hosted projection before both JSON values.
+// v19 stores the start of the Hosted projection before both JSON values.
 // Count without allocating a payload, then stream into the one leased buffer.
 struct Measure<'a> {
     len: usize,
