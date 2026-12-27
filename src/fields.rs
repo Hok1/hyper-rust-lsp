@@ -29,10 +29,12 @@ impl Fields {
         for item in &file.items {
             if let Item::Struct(s) = item {
                 let start = s.ident.span().byte_range().start;
-                structs
-                    .entry(&s.ident)
-                    .and_modify(|v| *v = None)
-                    .or_insert(s.attrs.is_empty().then_some(start));
+                structs.entry(&s.ident).and_modify(|v| *v = None).or_insert(
+                    s.attrs
+                        .iter()
+                        .all(|a| a.path().is_ident("derive") || a.path().is_ident("doc"))
+                        .then_some(start),
+                );
                 for field in &s.fields {
                     if let Some(id) = &field.ident
                         && field.attrs.is_empty()
@@ -75,15 +77,19 @@ impl Fields {
                     Stmt::Expr(e, _) => Some(e),
                     _ => break,
                 };
-                if let Some(Expr::Field(e)) = expr
-                    && e.attrs.is_empty()
-                    && let syn::Member::Named(id) = &e.member
-                    && let Expr::Path(p) = e.base.as_ref()
-                    && let Some(var) = p.path.get_ident()
-                    && let Some(ty) = bindings.get(var)
-                    && let Some(Some(owner)) = structs.get(*ty)
-                {
-                    out.uses.push((id.span().byte_range().start, *owner));
+                if let Some(expr) = expr {
+                    let mut visitor = Receiver(|e: &syn::ExprField| {
+                        if e.attrs.is_empty()
+                            && let syn::Member::Named(id) = &e.member
+                            && let Expr::Path(p) = e.base.as_ref()
+                            && let Some(var) = p.path.get_ident()
+                            && let Some(ty) = bindings.get(var)
+                            && let Some(Some(owner)) = structs.get(*ty)
+                        {
+                            out.uses.push((id.span().byte_range().start, *owner));
+                        }
+                    });
+                    syn::visit::Visit::visit_expr(&mut visitor, expr);
                 }
                 let Stmt::Local(l) = stmt else { continue };
                 let (pat, ty) = match &l.pat {
@@ -117,4 +123,34 @@ impl Fields {
         }
         out
     }
+}
+
+// Only descend through expressions that cannot introduce bindings. In
+// particular, a let chain can change the meaning of a subsequent operand.
+struct Receiver<F>(F);
+impl<'ast, F: FnMut(&syn::ExprField)> syn::visit::Visit<'ast> for Receiver<F> {
+    fn visit_expr(&mut self, e: &'ast Expr) {
+        match e {
+            Expr::Field(field) => (self.0)(field),
+            Expr::Call(_)
+            | Expr::MethodCall(_)
+            | Expr::Paren(_)
+            | Expr::Tuple(_)
+            | Expr::Reference(_)
+            | Expr::Try(_)
+            | Expr::Return(_)
+            | Expr::Await(_)
+            | Expr::Assign(_)
+            | Expr::Array(_)
+            | Expr::Index(_)
+            | Expr::Unary(_)
+            | Expr::Struct(_)
+            | Expr::Cast(_) => {}
+            _ => return,
+        }
+        syn::visit::visit_expr(self, e);
+    }
+    fn visit_type(&mut self, _: &'ast Type) {}
+    fn visit_attribute(&mut self, _: &'ast syn::Attribute) {}
+    fn visit_block(&mut self, _: &'ast syn::Block) {}
 }

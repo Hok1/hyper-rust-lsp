@@ -462,6 +462,11 @@ fn return_shape_ignores_unproven_and_valid_bodies() {
 fn fields_require_a_proven_local_receiver() {
     for (body, valid) in [
         ("fn f(x:&Model){x.na}", true),
+        ("fn f(x:&Model){send(&x.na.clone());}", true),
+        ("fn f(x:Model){let y = (x.na, 1);}", true),
+        ("fn f(x:Model){if let Some(x)=other() && x.na {}}", false),
+        ("fn f(x:Model){call(|x| x.na);}", false),
+        ("fn f(x:Model){match other(){Some(x)=>x.na,_=>0}}", false),
         ("fn f(){let x:Model=make();let _=x.na;}", true),
         ("fn f(){let x=Model{name:1,native:2};x.na}", true),
         ("fn f(x:Model){let x=make();x.na}", false),

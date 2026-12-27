@@ -85,4 +85,4 @@ Core 宿主调用 `hyper_rust_lsp::core::create_provider(host, root)`，传入 `
 
 ### Rust field completion
 
-The editor can complete a parsed field prefix in a direct expression statement or let initializer. It requires a unique same-file top-level struct and a simple typed argument, typed local or struct literal in a free function. Results remain Partial. Nested scopes, unknown shadows, generic functions, conditional fields and dynamic receivers do not supply a proof. A bare dot without a parsed member is unsupported.
+The editor can complete a parsed field prefix in a statement or let initializer, including calls, references and tuples. It requires a unique same-file top-level struct and a simple typed argument, typed local or struct literal in a free function. Results remain Partial. Nested scopes, unknown shadows, generic functions, conditional fields and dynamic receivers do not supply a proof. A bare dot without a parsed member is unsupported.
