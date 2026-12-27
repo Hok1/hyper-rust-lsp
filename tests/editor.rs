@@ -802,3 +802,79 @@ fn bare_dot_to_definition_and_diagnostics_on_the_applied_edit() {
     );
     assert_eq!(rust.parses(), 3);
 }
+
+#[test]
+fn crate_visible_record_preserves_rust_field_names_and_checks_helper_scope() {
+    let imports = "use serde::{Deserialize, Serialize};";
+    let attrs = r#"#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")]"#;
+    let model = "pub(crate) struct Record {pub key_id:u32, pub(crate) key_code:u8, key_private:u8, pub(self) key_self:u8, #[cfg(other)] pub key_flag:u8}";
+    let caller = "file:///example/src/caller.rs";
+    let body = "fn lookup(record:&crate::api::Record){\nlet value=record.key.as_ref();}";
+    for (source, valid) in [
+        (format!("{imports}{attrs}{model}"), true),
+        (model.to_string(), true),
+        (format!("{attrs}{model}"), false),
+        (
+            format!("use other::{{Deserialize,Serialize}};{attrs}{model}"),
+            false,
+        ),
+        (format!("{imports} use other::*;{attrs}{model}"), false),
+        (format!("{imports} mod serde{{}} {attrs}{model}"), false),
+        (format!("{imports} #[unknown] {attrs}{model}"), false),
+        (
+            format!("{imports} #[derive(Unknown)] {attrs}{model}"),
+            false,
+        ),
+        (
+            format!("{imports} #[derive(Serialize)] #[serde(flatten)] {model}"),
+            false,
+        ),
+        (format!("{imports} #[cfg(maybe)] {attrs}{model}"), false),
+        (
+            format!("{imports} {attrs}{model} pub struct Record{{pub key_bad:u8}}"),
+            false,
+        ),
+        (
+            format!("{imports}{attrs}struct Record{{pub key_id:u8}}"),
+            false,
+        ),
+    ] {
+        let (rt, rust) = setup("mod api;mod caller;");
+        rt.apply(&[saved(caller, body), saved(API, &source)])
+            .unwrap();
+        let (p, h) = rust.connect("a", 65536).unwrap();
+        let e = Editor::new(&h, "a", &|| 1, Some(&p));
+        let page = e.run(
+            e.query(
+                "visible",
+                Some(Document {
+                    uri: caller.into(),
+                    version: 1,
+                }),
+                Action::Completion {
+                    position: pos(20),
+                    trigger: None,
+                },
+                10,
+            ),
+            &Cancellation::default(),
+        );
+        assert_eq!(page.status, Status::Partial);
+        let labels: Vec<_> = page
+            .items
+            .iter()
+            .map(|entry| {
+                let Entry::Completion { label, replace, .. } = entry else {
+                    panic!()
+                };
+                assert_eq!(replace.expected, "key");
+                label.as_str()
+            })
+            .collect();
+        if valid {
+            assert_eq!(labels, ["key_code", "key_id"], "{source}");
+        } else {
+            assert!(labels.is_empty(), "{source}");
+        }
+    }
+}
