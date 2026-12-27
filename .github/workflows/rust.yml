@@ -45,14 +45,33 @@ jobs:
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
             cargo +stable fetch --locked
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
-            foreach ($mode in 'debug','focused','focused-syn','release') {
+            foreach ($mode in 'focused-syn','focused-json','focused-core') {
               $flags = @()
               if ($mode -eq 'release') { $flags = @('--release') }
               if ($mode -like 'focused*') {
                 $flags = @('--config','profile.dev.package.hyper-rust-lsp.opt-level=2')
-                if ($mode -eq 'focused-syn') {
+                if ($mode -like 'focused-*') {
                   $flags += @('--config','profile.dev.package.syn.opt-level=2','--config','profile.dev.package.proc-macro2.opt-level=2')
                 }
+              }
+              if ($mode -in 'focused-json','focused-core') {
+                foreach ($pkg in 'serde_json','serde_core','serde','memchr','itoa','ryu','zmij') {
+                  if (Select-String -Path Cargo.lock -Pattern ('^name = "' + $pkg + '" = "$rev-$mode"
+              foreach ($name in 'session_id','project') {
+                $env:SITE = $name
+                cargo +stable test --offline --locked @flags --features sqlite --test manifest -- --exact public_snapshot --nocapture
+                if ($LASTEXITCODE) { exit $LASTEXITCODE }
+              }
+            }
+            Pop-Location
+          }
+) -Quiet) {
+                    $flags += @('--config',"profile.dev.package.$pkg.opt-level=2")
+                  }
+                }
+              }
+              if ($mode -eq 'focused-core') {
+                $flags += @('--config','profile.dev.package.hyper-lsp-core.opt-level=2')
               }
               $env:RUNKEY = "$rev-$mode"
               foreach ($name in 'session_id','project') {
