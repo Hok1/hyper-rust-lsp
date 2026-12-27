@@ -1597,11 +1597,6 @@ fn explicit_sibling_call_requires_a_closed_public_binding() {
         .unwrap();
         let col = body.find("save").unwrap() as u32;
         let (mut q, page) = definition(&p, &h, caller, 0, col);
-        eprintln!(
-            "sibling missing={missing} {root} {body} {decl} status={:?} direct={}",
-            page.status,
-            page.direct(&q).is_some()
-        );
         assert_eq!(
             page.direct(&q).is_some(),
             expected,

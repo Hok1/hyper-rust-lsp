@@ -11,6 +11,10 @@ pub(super) struct Fields {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conditional_crate_fields: Vec<usize>,
     pub children: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub public_functions: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sibling_calls: Vec<usize>,
     pub external: Vec<ChildUse>,
 }
 
@@ -134,6 +138,32 @@ fn known_record(
     !helper || *scope.get_or_init(|| serde_scope(file))
 }
 
+// Collect syntax evidence before cfg selection. Do not follow aliases,
+// macros, nested items or calls whose enclosing body contains attributes.
+struct SiblingCalls<'a> {
+    offsets: &'a mut Vec<usize>,
+    attributed: bool,
+}
+impl<'ast> syn::visit::Visit<'ast> for SiblingCalls<'_> {
+    fn visit_item(&mut self, _: &'ast Item) {}
+    fn visit_attribute(&mut self, _: &'ast syn::Attribute) {
+        self.attributed = true;
+    }
+    fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+        if let Expr::Path(p) = call.func.as_ref()
+            && p.qself.is_none()
+            && p.path.leading_colon.is_none()
+            && p.path.segments.len() == 3
+            && p.path.segments[0].ident == "crate"
+            && p.path.segments.iter().all(|s| s.arguments.is_empty())
+        {
+            self.offsets
+                .push(p.path.segments[2].ident.span().byte_range().start);
+        }
+        syn::visit::visit_expr_call(self, call);
+    }
+}
+
 impl Fields {
     pub fn collect(file: &syn::File, active: crate::config::Active<'_>) -> Self {
         let mut out = Self::default();
@@ -144,6 +174,27 @@ impl Fields {
         let mut structs = BTreeMap::new();
         let mut modules = BTreeMap::new();
         for item in &file.items {
+            if let Item::Fn(f) = item
+                && f.attrs.iter().all(crate::literal_doc)
+                && f.sig
+                    .inputs
+                    .iter()
+                    .all(|a| matches!(a, FnArg::Typed(t) if t.attrs.is_empty()))
+            {
+                if matches!(f.vis, syn::Visibility::Public(_)) {
+                    out.public_functions
+                        .push(f.sig.ident.span().byte_range().start);
+                }
+                let start = out.sibling_calls.len();
+                let mut calls = SiblingCalls {
+                    offsets: &mut out.sibling_calls,
+                    attributed: false,
+                };
+                syn::visit::Visit::visit_block(&mut calls, &f.block);
+                if calls.attributed {
+                    out.sibling_calls.truncate(start);
+                }
+            }
             if let Item::Mod(m) = item {
                 modules
                     .entry(&m.ident)
