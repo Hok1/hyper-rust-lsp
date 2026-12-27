@@ -167,6 +167,54 @@ impl<'ast> syn::visit::Visit<'ast> for SiblingCalls<'_> {
 impl Fields {
     pub fn collect(file: &syn::File, active: crate::config::Active<'_>) -> Self {
         let mut out = Self::default();
+        // These built-ins cannot replace a declaration or alter its visibility.
+        // Keep their treatment separate from field and serde evidence.
+        let known = |a: &syn::Attribute| {
+            crate::literal_doc(a)
+                || active.visible_field(std::slice::from_ref(a))
+                || a.path().get_ident().is_some_and(|id| {
+                    matches!(
+                        id.to_string().as_str(),
+                        "inline"
+                            | "cold"
+                            | "allow"
+                            | "warn"
+                            | "deny"
+                            | "forbid"
+                            | "expect"
+                            | "deprecated"
+                            | "must_use"
+                            | "track_caller"
+                    )
+                })
+        };
+        if file.attrs.iter().all(known) {
+            for item in &file.items {
+                if let Item::Fn(f) = item
+                    && f.attrs.iter().all(known)
+                    && f.sig
+                        .inputs
+                        .iter()
+                        .all(|a| matches!(a, FnArg::Typed(t) if t.attrs.is_empty()))
+                {
+                    if crate_visible(&f.vis)
+                        || matches!(&f.vis,syn::Visibility::Restricted(v) if v.path.is_ident("super"))
+                    {
+                        out.sibling_exports
+                            .push(f.sig.ident.span().byte_range().start);
+                    }
+                    let start = out.sibling_calls.len();
+                    let mut calls = SiblingCalls {
+                        offsets: &mut out.sibling_calls,
+                        attributed: false,
+                    };
+                    syn::visit::Visit::visit_block(&mut calls, &f.block);
+                    if calls.attributed {
+                        out.sibling_calls.truncate(start);
+                    }
+                }
+            }
+        }
         if !file.attrs.iter().all(crate::literal_doc) {
             return out;
         }
@@ -174,31 +222,6 @@ impl Fields {
         let mut structs = BTreeMap::new();
         let mut modules = BTreeMap::new();
         for item in &file.items {
-            if let Item::Fn(f) = item
-                && f.attrs
-                    .iter()
-                    .all(|a| crate::literal_doc(a) || active.visible_field(std::slice::from_ref(a)))
-                && f.sig
-                    .inputs
-                    .iter()
-                    .all(|a| matches!(a, FnArg::Typed(t) if t.attrs.is_empty()))
-            {
-                if crate_visible(&f.vis)
-                    || matches!(&f.vis,syn::Visibility::Restricted(v) if v.path.is_ident("super"))
-                {
-                    out.sibling_exports
-                        .push(f.sig.ident.span().byte_range().start);
-                }
-                let start = out.sibling_calls.len();
-                let mut calls = SiblingCalls {
-                    offsets: &mut out.sibling_calls,
-                    attributed: false,
-                };
-                syn::visit::Visit::visit_block(&mut calls, &f.block);
-                if calls.attributed {
-                    out.sibling_calls.truncate(start);
-                }
-            }
             if let Item::Mod(m) = item {
                 modules
                     .entry(&m.ident)
