@@ -1008,3 +1008,76 @@ fn child_dot_needs_authorized_unambiguous_module_and_current_ticket() {
         }
     }
 }
+
+#[test]
+fn literal_docs_do_not_suppress_proven_returns_or_reuse_stale_diagnostics() {
+    let code = "//! file docs 😀\r\n/// typed docs\r\nfn first(){/*😀*/ true}\r\n#[doc = \"docs\"]\r\nfn second()->(u8,){return \"x//y\";}\r\n#[cfg(other)] fn conditional(){true}\r\n#[doc = include_str!(\"absent\")] fn opaque(){false}\r\n#[unknown] fn generated(){1}\r\nfn ok(){let _ = \"return 1;\";}";
+    let (rt, rust) = setup(code);
+    let (p, h) = rust.connect("a", 65536).unwrap();
+    let e = Editor::new(&h, "a", &|| 1, Some(&p));
+    let c = Cancellation::default();
+    let ask = || e.query("doc", doc(), Action::Diagnostics(Scope::File), 1);
+    let first = e.run(ask(), &c);
+    assert_eq!(first.status, Status::Partial);
+    let verify = |items: &[Entry], expected: &str| {
+        let [
+            Entry::Diagnostic {
+                rule,
+                location,
+                fix_ids,
+                ..
+            },
+        ] = items
+        else {
+            panic!("missing documented return diagnostic");
+        };
+        assert_eq!(rule, "rust.return-shape");
+        assert!(fix_ids.is_empty());
+        let range = location.range;
+        assert_eq!(
+            &code[byte_offset(code, range.start).unwrap()..byte_offset(code, range.end).unwrap()],
+            expected
+        );
+    };
+    verify(&first.items, "true");
+    let second = e.run(first.next.unwrap(), &c);
+    verify(&second.items, "\"x//y\"");
+    assert!(second.next.is_none());
+    assert_eq!(rust.parses(), 1);
+    let old = e.run(ask(), &c).next.unwrap();
+    rt.apply(&[Change::Edit {
+        session: "a".into(),
+        document: Document {
+            version: 2,
+            ..doc().unwrap()
+        },
+        text: "//! docs\nfn first(){}".into(),
+    }])
+    .unwrap();
+    assert_eq!(e.revalidate(&second, &c), Err(Status::Stale));
+    rt.apply(&[Change::Close {
+        session: "a".into(),
+        uri: LIB.into(),
+    }])
+    .unwrap();
+    assert_eq!(e.run(old, &c).status, Status::Stale);
+    let current = e.run(ask(), &c);
+    verify(&current.items, "true");
+    rt.revoke();
+    assert!(e.run(current.next.unwrap(), &c).items.is_empty());
+}
+
+#[test]
+fn inner_cfg_or_computed_docs_still_block_return_diagnostics() {
+    for prefix in ["#![cfg(unknown)]", "#![doc = include_str!(\"absent\")]"] {
+        let (_rt, rust) = setup(&format!("{prefix}\n/// docs\nfn unchecked(){{true}}"));
+        let (p, h) = rust.connect("a", 65536).unwrap();
+        let e = Editor::new(&h, "a", &|| 1, Some(&p));
+        let page = e.run(
+            e.query("opaque", doc(), Action::Diagnostics(Scope::File), 10),
+            &Cancellation::default(),
+        );
+        assert_eq!(page.status, Status::Partial);
+        assert!(page.items.is_empty());
+    }
+}

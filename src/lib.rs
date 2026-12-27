@@ -13,6 +13,18 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use syn::{Item, UseTree};
 
+// syn represents both inner and outer documentation comments as literal
+// doc attributes. Computed values and attribute macros remain opaque.
+fn literal_doc(attr: &syn::Attribute) -> bool {
+    let syn::Meta::NameValue(name) = &attr.meta else {
+        return false;
+    };
+    let syn::Expr::Lit(value) = &name.value else {
+        return false;
+    };
+    name.path.is_ident("doc") && matches!(value.lit, syn::Lit::Str(_))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum Kind {
     Struct,
