@@ -12,7 +12,7 @@ pub(super) struct Fields {
     pub conditional_crate_fields: Vec<usize>,
     pub children: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub public_functions: Vec<usize>,
+    pub sibling_exports: Vec<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sibling_calls: Vec<usize>,
     pub external: Vec<ChildUse>,
@@ -175,14 +175,18 @@ impl Fields {
         let mut modules = BTreeMap::new();
         for item in &file.items {
             if let Item::Fn(f) = item
-                && f.attrs.iter().all(crate::literal_doc)
+                && f.attrs
+                    .iter()
+                    .all(|a| crate::literal_doc(a) || active.visible_field(std::slice::from_ref(a)))
                 && f.sig
                     .inputs
                     .iter()
                     .all(|a| matches!(a, FnArg::Typed(t) if t.attrs.is_empty()))
             {
-                if matches!(f.vis, syn::Visibility::Public(_)) {
-                    out.public_functions
+                if crate_visible(&f.vis)
+                    || matches!(&f.vis,syn::Visibility::Restricted(v) if v.path.is_ident("super"))
+                {
+                    out.sibling_exports
                         .push(f.sig.ident.span().byte_range().start);
                 }
                 let start = out.sibling_calls.len();
