@@ -529,3 +529,60 @@ fn editor_reuses_manifest_facts_and_still_checks_access() {
     assert!(!denied.complete && denied.items.is_empty());
     assert_eq!(rust.parses(), 1);
 }
+
+#[test]
+fn manifest_definitions_do_not_consume_other_files_reference_pages() {
+    let rt = Runtime::new("w", ROOT, Arc::new(Budget::new(8 << 20))).unwrap();
+    let rust = SharedRust::install(&rt, ROOT, "pair", 1 << 20).unwrap();
+    let a = "file:///pair/src/left.rs";
+    let b = "file:///pair/src/right.rs";
+    let left = "pub fn left(){crate::right::right();}";
+    let right = "pub fn right(){crate::left::left();}\nfn call(){right();}";
+    let files = Inventory(
+        [
+            ("file:///pair/Cargo.toml", "[package]\nname='pair'"),
+            ("file:///pair/src/lib.rs", "mod left;mod right;"),
+            (a, left),
+            (b, right),
+        ]
+        .into_iter()
+        .map(|(path, src)| (path.to_string(), Arc::from(src)))
+        .collect(),
+    );
+    let (p, h) = rust
+        .bind_with_files(rt.session("a").unwrap(), Arc::new(files), 65536)
+        .unwrap();
+    let c = Cancellation::default();
+    let request = |uri: &str, col: usize| -> Request {
+        serde_json::from_value(serde_json::json!({
+           "contract":"H1","workspaceId":"w","sessionId":"a","revision":h.revision(),
+           "requestId":"two-way","operation":"definition","document":{"uri":uri,"version":1},
+           "position":{"line":0,"character":col}
+        }))
+        .unwrap()
+    };
+    let q = request(a, left.rfind("right").unwrap());
+    let page = collect(&p, &h, &q, &c);
+    let hit = page.direct(&q).unwrap();
+    assert_eq!(hit.uri, b);
+    let mut refs = request(b, hit.range.start.character as usize);
+    refs.operation = Operation::References;
+    refs.include_declaration = Some(false);
+    refs.limit = Some(1);
+    let first = collect(&p, &h, &refs, &c);
+    assert_eq!(first.items.len(), 1);
+    assert_eq!(first.items[0].uri, a);
+    refs.cursor = Some(first.next_cursor.unwrap());
+    let reverse = request(b, right.rfind("left").unwrap());
+    assert_eq!(
+        collect(&p, &h, &reverse, &c).direct(&reverse).unwrap().uri,
+        a
+    );
+    let last = collect(&p, &h, &refs, &c);
+    assert!(last.complete && last.next_cursor.is_none());
+    assert_eq!(last.items.len(), 1);
+    assert_eq!(last.items[0].uri, b);
+    assert_eq!(last.items[0].range.start.line, 1);
+    #[cfg(windows)]
+    assert_eq!(rust.parses(), 3);
+}

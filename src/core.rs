@@ -189,6 +189,7 @@ impl RustProvider {
                 let Some(uri) = deferred.get(file) else {
                     return Ok(crate::LeafSource {
                         text: files[file].clone(),
+                        bind_occurrences: true,
                         analyzed: None,
                     });
                 };
@@ -219,6 +220,11 @@ impl RustProvider {
                     .checked_sub(snap.text.len())
                     .ok_or(Error::BudgetExceeded)?;
                 Ok(crate::LeafSource {
+                    // Definitions (including editor lookups) only resolve uses at
+                    // the requested position. All files still supply declarations,
+                    // aliases, visibility, cfg and other relations.
+                    bind_occurrences: r.operation != Operation::Definition
+                        || requested.as_ref().is_none_or(|(name, _)| name == file),
                     text: snap.text.clone(),
                     analyzed,
                 })
