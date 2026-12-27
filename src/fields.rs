@@ -22,7 +22,7 @@ pub(super) struct ChildUse {
     pub name: std::ops::Range<usize>,
 }
 
-fn declared(ty: &Type) -> Option<&syn::Path> {
+pub(super) fn declared(ty: &Type) -> Option<&syn::Path> {
     let Type::Path(p) = (match ty {
         Type::Reference(r) => r.elem.as_ref(),
         other => other,

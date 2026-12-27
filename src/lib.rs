@@ -1651,7 +1651,54 @@ struct Calls<'a> {
     module: &'a str,
     types: Map<String, Vec<String>>,
 }
+// A closure captures outer bindings except the names bound by its patterns.
+// Do not let an inferred or destructured parameter inherit a receiver type.
+struct Shadow<'a>(&'a mut Map<String, Vec<String>>);
+impl<'ast> syn::visit::Visit<'ast> for Shadow<'_> {
+    fn visit_pat(&mut self, pat: &'ast syn::Pat) {
+        match pat {
+            syn::Pat::Ident(binding) => {
+                self.0.remove(&binding.ident.to_string());
+            }
+            syn::Pat::Macro(_) | syn::Pat::Verbatim(_) => self.0.clear(),
+            _ => {}
+        }
+        syn::visit::visit_pat(self, pat);
+    }
+}
 impl<'ast> syn::visit::Visit<'ast> for Calls<'_> {
+    fn visit_expr_closure(&mut self, expr: &'ast syn::ExprClosure) {
+        if expr.inputs.is_empty() {
+            syn::visit::visit_expr_closure(self, expr);
+            return;
+        }
+        let outer = self.types.clone();
+        for pat in &expr.inputs {
+            syn::visit::Visit::visit_pat(&mut Shadow(&mut self.types), pat);
+        }
+        // Only an explicit crate-rooted path avoids local type parameters
+        // and imports. Resolve it against the actual module graph as usual.
+        for pat in &expr.inputs {
+            if expr.attrs.is_empty()
+                && let syn::Pat::Type(t) = pat
+                && t.attrs.is_empty()
+                && let syn::Pat::Ident(binding) = t.pat.as_ref()
+                && binding.attrs.is_empty()
+                && binding.subpat.is_none()
+                && let Some(path) = fields::declared(&t.ty)
+                && path.leading_colon.is_none()
+                && path.segments.len() > 1
+                && path.segments[0].ident == "crate"
+                && path.segments.iter().all(|s| s.arguments.is_empty())
+            {
+                self.types
+                    .insert(binding.ident.to_string(), vec![path_name(path)]);
+            }
+        }
+        syn::visit::visit_expr_closure(self, expr);
+        self.types = outer;
+    }
+
     fn visit_item_fn(&mut self, f: &'ast syn::ItemFn) {
         for arg in &f.sig.inputs {
             if let syn::FnArg::Typed(a) = arg
