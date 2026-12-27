@@ -558,7 +558,11 @@ fn authorized_nonresident_pages_reopen_edit_and_revoke() {
             if cached {
                 let expected = [3, 0, 1][pass];
                 assert_eq!(rust.parses(), expected);
-                assert_eq!(rt.cache_stats().unwrap().hits, 9 - expected as u64);
+                // Each of the three leaves hits SQLite once, on the first
+                // authorized read after a write or reopen. Later pages still
+                // read the host but reuse the verified payload in memory.
+                let stats = rt.cache_stats().unwrap();
+                assert_eq!((stats.hits, stats.writes), (3, expected as u64));
             }
             if pass == 2 {
                 rt.revoke();
