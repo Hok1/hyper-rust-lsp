@@ -377,8 +377,7 @@ fn split_inherent_impls_keep_every_method_and_stable_parents_across_pages() {
         assert_eq!(rows.len(), 515);
         let mut ids = std::collections::BTreeSet::new();
         let mut methods = std::collections::BTreeMap::new();
-        for pair in rows[1..].chunks_exact(2) {
-            let (parent, method) = (&pair[0], &pair[1]);
+        for [parent, method] in rows[1..].as_chunks::<2>().0 {
             assert_eq!(parent.signature.as_deref(), Some("impl Host"));
             assert!(ids.insert(&parent.symbol_id));
             assert!(ids.insert(&method.symbol_id));
