@@ -398,3 +398,17 @@ fn split_inherent_impls_keep_every_method_and_stable_parents_across_pages() {
     assert!(first.contains_key("action256"));
     assert_eq!(first, outline((0..257).rev().collect(), "let _ = 1;"));
 }
+
+#[test]
+fn indistinguishable_conditional_impls_do_not_gain_positional_identities() {
+    let code = "struct S; #[cfg(a)] impl S {fn f(){}} #[cfg(b)] impl S {fn f(){}}";
+    let (p, h) = setup(&[("Cargo.toml", CARGO), (LIB, code)]);
+    let hosted = Hosted::new(&h, "s", &|| 1, Some(&p));
+    let page = hosted.structure(
+        &hosted.query("conditional", doc(LIB), None, 10),
+        &Cancellation::default(),
+    );
+    assert_eq!(page.status, Status::Partial);
+    assert!(!page.complete);
+    assert_eq!(page.items.iter().filter(|row| row.name == "f").count(), 1);
+}
