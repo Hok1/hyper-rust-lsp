@@ -88,3 +88,5 @@ Rust facts v20 reuse verified field cfg for member completion on valid and repai
 Rust facts v21 distinguish inherent impl blocks with the same header by their sorted associated names and kinds. Reordering blocks or editing method bodies preserves identity. Adding or removing members can change the block and child IDs. Identical blocks without distinguishing members remain ambiguous. The first authorized read rebuilds earlier facts. Subsequent clean reopens reuse v21.
 
 Rust facts v22 retain direct return-shape diagnostics on free functions and files with literal documentation attributes. Conditional attributes, computed documentation and other macros remain unverified. These diagnostics provide no automatic edit and remain Partial. Earlier Rust facts are rebuilt on the first authorized read.
+
+Rust facts v23 isolate closure parameter bindings from captured receiver types. Explicit crate-rooted receiver paths with no generic arguments can bind to the current module graph. Inferred or destructured parameters cannot inherit an outer receiver by name. Earlier Rust facts must be rebuilt on demand to discard stale reference paths.

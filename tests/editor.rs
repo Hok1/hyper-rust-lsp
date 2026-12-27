@@ -1139,4 +1139,19 @@ fn run(x: &Outer) {
             assert_eq!(uri, target, "{line} {name}");
         }
     }
+    for (line, expected) in [(4, vec![4]), (5, vec![5, 8])] {
+        let row = code.lines().nth(line).unwrap();
+        for name in ["read", "value"] {
+            let req: Request = serde_json::from_value(serde_json::json!({
+                "contract":"H1","workspaceId":"w","sessionId":"a","requestId":"refs",
+                "revision":h.revision(),"operation":"references","document":doc(),
+                "position":{"line":line,"character":row.find(name).unwrap()},
+                "includeDeclaration":false
+            }))
+            .unwrap();
+            let refs = collect(&p, &h, &req, &c);
+            let lines: Vec<_> = refs.items.iter().map(|i| i.range.start.line).collect();
+            assert_eq!(lines, expected, "{line} {name}");
+        }
+    }
 }
