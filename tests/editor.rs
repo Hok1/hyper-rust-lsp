@@ -592,3 +592,44 @@ fn explicit_module_fields_require_visible_authorized_unique_struct() {
         }
     }
 }
+
+#[test]
+fn sibling_receiver_binds_at_crate_root_not_caller() {
+    let body = "mod api {pub struct Model{pub nasty:u8}}\nfn f(x:&crate::api::Model){x.na}";
+    for (root, valid) in [
+        ("mod api;mod caller;", true),
+        ("#[cfg(unknown)] mod api;mod caller;", false),
+        ("mod caller;", false),
+    ] {
+        let (rt, rust) = setup(root);
+        let caller = "file:///example/src/caller.rs";
+        rt.apply(&[
+            saved(caller, body),
+            saved(API, "pub struct Model{pub name:u8,native:u8}"),
+        ])
+        .unwrap();
+        let (p, h) = rust.connect("a", 65536).unwrap();
+        let e = Editor::new(&h, "a", &|| 1, Some(&p));
+        let page = e.run(
+            e.query(
+                "sibling",
+                Some(Document {
+                    uri: caller.into(),
+                    version: 1,
+                }),
+                Action::Completion {
+                    position: pos((body.lines().nth(1).unwrap().find(".na").unwrap() + 3) as u32),
+                    trigger: None,
+                },
+                10,
+            ),
+            &Cancellation::default(),
+        );
+        assert_eq!(page.status, Status::Partial);
+        if valid {
+            assert!(matches!(page.items.as_slice(),[Entry::Completion{label,..}] if label=="name"));
+        } else {
+            assert!(page.items.is_empty());
+        }
+    }
+}

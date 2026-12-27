@@ -309,12 +309,25 @@ fn complete(
             .find(|d| d.start == *owner && d.kind == crate::Kind::Struct)
             .map(|d| (d, &part.fields.allowed))
     } else if let Some(usage) = part.fields.external.iter().find(|u| u.at == start) {
-        if usage.root && part.module.contains("::") {
-            return gap("crate path is outside this module");
-        }
+        let parent = if usage.root {
+            let root = part.module.split("::").next().ok_or(Status::Error)?;
+            let mut roots = index.parts.values().filter(|p| p.module == root);
+            let Some(parent) = roots.next() else {
+                return gap("crate root unavailable");
+            };
+            if roots.next().is_some() {
+                return gap("ambiguous crate root");
+            }
+            parent
+        } else {
+            part
+        };
         let child = text.get(usage.child.clone()).ok_or(Status::Error)?;
         let name = text.get(usage.name.clone()).ok_or(Status::Error)?;
-        let module = format!("{}::{child}", part.module);
+        if !parent.fields.children.iter().any(|m| m == child) {
+            return gap("child module not proven");
+        }
+        let module = format!("{}::{child}", parent.module);
         let path = format!("{module}::{name}");
         let mut targets = index.parts.values().filter(|p| p.module == module);
         let Some(target) = targets.next() else {

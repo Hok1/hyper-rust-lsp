@@ -8,6 +8,7 @@ pub(super) struct Fields {
     pub uses: Vec<(usize, usize)>,
     pub allowed: Vec<usize>,
     pub exported: Vec<usize>,
+    pub children: Vec<String>,
     pub external: Vec<ChildUse>,
 }
 
@@ -73,9 +74,11 @@ impl Fields {
             }
         }
 
-        if structs.is_empty() && modules.is_empty() {
-            return out;
-        }
+        out.children = modules
+            .into_iter()
+            .filter(|(_, ok)| *ok)
+            .map(|(id, _)| id.to_string())
+            .collect();
         for item in &file.items {
             let Item::Fn(f) = item else { continue };
             if !f.attrs.is_empty()
@@ -124,7 +127,6 @@ impl Fields {
                                 && ty.segments.iter().all(|s| s.arguments.is_empty())
                                 && (ty.segments[0].ident == "self"
                                     || ty.segments[0].ident == "crate")
-                                && modules.get(&ty.segments[1].ident) == Some(&true)
                             {
                                 out.external.push(ChildUse {
                                     at,
