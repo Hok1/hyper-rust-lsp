@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use std::{sync::atomic::AtomicBool, time::Instant};
 
 const URI: &str = "file:///large/src/lib.rs";
-fn fixture(op: &str) -> (Provider, Value) {
+fn source(op: &str) -> (String, Value) {
     let (code, col) = if op == "references" {
         (
             format!(
@@ -19,6 +19,11 @@ fn fixture(op: &str) -> (Provider, Value) {
         }
         (code, 6)
     };
+    let q = json!({"contract":"H1","workspaceId":"W","sessionId":"a","requestId":"q","revision":1,"operation":op,"document":{"uri":URI,"version":1},"position":{"line":0,"character":col},"includeDeclaration":false,"limit":200});
+    (code, q)
+}
+fn fixture(op: &str) -> (Provider, Value) {
+    let (code, q) = source(op);
     let provider = create_provider(
         "file:///large",
         "W",
@@ -28,7 +33,6 @@ fn fixture(op: &str) -> (Provider, Value) {
         ],
     )
     .unwrap();
-    let q = json!({"contract":"H1","workspaceId":"W","sessionId":"a","requestId":"q","revision":1,"operation":op,"document":{"uri":URI,"version":1},"position":{"line":0,"character":col},"includeDeclaration":false,"limit":200});
     (provider, q)
 }
 fn scan(p: &Provider, mut q: Value, all: bool, verify: bool) -> usize {
@@ -143,5 +147,77 @@ fn sample_occurrences() {
                 String::from_utf8_lossy(&output.stdout)
             );
         }
+    }
+}
+
+#[test]
+#[ignore]
+fn shared_lease_sample() {
+    use hyper_lsp_core::{
+        shared::{Runtime, WorkspaceFiles},
+        *,
+    };
+    use hyper_rust_lsp::core::SharedRust;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    const MANIFEST: &str = "file:///large/Cargo.toml";
+    struct Files(Arc<str>, AtomicUsize, AtomicUsize);
+    impl WorkspaceFiles for Files {
+        fn visit(&self, _: &Cancellation, f: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+            f(MANIFEST)?;
+            f(URI)
+        }
+        fn read(&self, uri: &str) -> Result<Arc<str>> {
+            match uri {
+                MANIFEST => {
+                    self.1.fetch_add(1, Ordering::Relaxed);
+                    Ok("[package]\nname='large'".into())
+                }
+                URI => {
+                    self.2.fetch_add(1, Ordering::Relaxed);
+                    Ok(self.0.clone())
+                }
+                _ => Err(Error::Missing),
+            }
+        }
+    }
+    for op in ["references", "implementation"] {
+        let (code, q) = source(op);
+        let files = Arc::new(Files(code.into(), AtomicUsize::new(0), AtomicUsize::new(0)));
+        let budget = Arc::new(Budget::new(100_000_000));
+        let rt = Runtime::new("W", "file:///large/", budget.clone()).unwrap();
+        let rust = SharedRust::install(&rt, "file:///large/", "large", 2_000_000).unwrap();
+        let (p, h) = rust
+            .bind_with_files(rt.session("a").unwrap(), files.clone(), 4_000_000)
+            .unwrap();
+        let mut req: Request = serde_json::from_value(q).unwrap();
+        req.revision = h.revision();
+        let mut count = 0;
+        loop {
+            let page = collect(&p, &h, &req, &Cancellation::default());
+            count += page.items.len();
+            if count == 200 || page.next_cursor.is_none() {
+                eprintln!(
+                    "ab shared {op} rows={count} status={:?} peak={} retained={} parses={} manifest={} source={}",
+                    page.status,
+                    budget.peak(),
+                    budget.in_use(),
+                    rust.parses(),
+                    files.1.load(Ordering::Relaxed),
+                    files.2.load(Ordering::Relaxed)
+                );
+            }
+            assert_eq!(page.status, Status::Ok);
+            if page.next_cursor.is_none() {
+                break;
+            }
+            req.cursor = page.next_cursor;
+        }
+        assert_eq!(count, 10_001);
+        rt.revoke();
+        let page = collect(&p, &h, &req, &Cancellation::default());
+        assert!(page.items.is_empty() && !page.complete);
     }
 }
