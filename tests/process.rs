@@ -47,8 +47,8 @@ fn stdio() {
         json!({"id":5,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":root().join("app/src/main.rs").unwrap().as_str()}}}),
         json!({"id":6,"method":"workspace/symbol","params":{"query":"Render"}}),
         json!({"id":7,"method":"textDocument/typeDefinition","params":{"textDocument":{"uri":root().join("app/src/main.rs").unwrap().as_str()},"position":{"line":8,"character":29}}}),
-        json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":root().join("app/src/main.rs").unwrap().as_str(),"version":2,"text":(0..205).map(|n|format!("fn name{n}(){{}}\n")).collect::<String>()}}}),
-        json!({"id":8,"method":"workspace/symbol","params":{"query":"name"}}),
+        json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":root().join("app/src/main.rs").unwrap().as_str(),"version":2,"text":(0..10_001).map(|n|format!("fn name字段{n}(){{}}\n")).collect::<String>()}}}),
+        json!({"id":"符号\"8","method":"workspace/symbol","params":{"query":"name"}}),
         json!({"id":3,"method":"shutdown"}),
         json!({"method":"exit"}),
     ] {
@@ -91,7 +91,18 @@ fn stdio() {
     assert_eq!(responses[3]["result"][0]["kind"], 23);
     assert_eq!(responses[4]["result"][0]["name"], "Render");
     assert_eq!(responses[5]["result"][0]["range"]["start"]["line"], 1);
-    assert_eq!(responses[6]["result"].as_array().unwrap().len(), 205);
+    assert!(
+        responses[6].get("error").is_none(),
+        "{}",
+        responses[6]["error"]
+    );
+    assert_eq!(responses[6]["id"], "符号\"8");
+    let symbols = responses[6]["result"].as_array().unwrap();
+    assert_eq!(symbols.len(), 10_001);
+    for (line, item) in symbols.iter().enumerate() {
+        assert_eq!(item["name"], format!("name字段{line}"));
+        assert_eq!(item["location"]["range"]["start"]["line"], line);
+    }
     assert_eq!(responses[7]["result"], Value::Null);
 }
 #[test]

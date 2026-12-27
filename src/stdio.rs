@@ -168,50 +168,35 @@ pub fn serve() -> Result<()> {
                     } else {
                         Value::Null
                     }
+                } else if r["nextCursor"].is_null() {
+                    Value::Array(exact_items(method, &mut r))
                 } else {
-                    let mut results = Vec::new();
-                    loop {
-                        results.extend(
-                            r["items"]
-                                .as_array_mut()
-                                .unwrap()
-                                .iter_mut()
-                                .filter(|i| i["confidence"] == "exact")
-                                .map(|i| {
-                                    let location =
-                                        json!({"uri":i["uri"].take(),"range":i["range"].take()});
-                                    if matches!(
-                                        method,
-                                        "textDocument/documentSymbol" | "workspace/symbol"
-                                    ) {
-                                        let kind = match i["kind"].as_str().unwrap_or("") {
-                                            "struct" => 23,
-                                            "trait" => 11,
-                                            "enum" => 10,
-                                            "variant" => 22,
-                                            "method" => 6,
-                                            "field" => 8,
-                                            "constant" => 14,
-                                            "type" => 5,
-                                            _ => 12,
-                                        };
-                                        json!({"location":location,"kind":kind,"name":i["name"]})
-                                    } else {
-                                        location
-                                    }
-                                }),
-                        );
-                        if r["nextCursor"].is_null() {
-                            break;
-                        }
-                        if results.len() >= 10000 {
-                            response["error"] = json!({"code":-32803,"message":"Too many results. Narrow the query."});
-                            break;
-                        }
-                        q["cursor"] = r["nextCursor"].take();
-                        r = host.as_ref().unwrap().query_with(&q, &cancel);
+                    if m.get("id").is_none() {
+                        continue;
                     }
-                    Value::Array(results)
+                    let provider = host.as_ref().unwrap();
+                    let size =
+                        write_pages(provider, method, q.clone(), r, &cancel, &mut io::sink())?;
+                    // The input thread can only cancel. This worker owns all
+                    // workspace changes, so replay sees the identical view.
+                    active.lock().unwrap().remove(&m["id"].to_string());
+                    if !cancel.load(Ordering::Acquire) {
+                        let prefix = format!(r#"{{"jsonrpc":"2.0","id":{},"result":["#, m["id"]);
+                        let length = prefix
+                            .len()
+                            .checked_add(size)
+                            .and_then(|n| n.checked_add(2))
+                            .ok_or("response length overflow")?;
+                        write!(out, "Content-Length: {length}\r\n\r\n{prefix}")?;
+                        // Once the header is sent the frame must finish.
+                        let committed = AtomicBool::new(false);
+                        let first = provider.query_with(&q, &committed);
+                        write_pages(provider, method, q, first, &committed, &mut out)?;
+                        out.write_all(b"]}")?;
+                        out.flush()?;
+                        continue;
+                    }
+                    Value::Null
                 }
             }
             _ => {
@@ -241,4 +226,69 @@ pub fn serve() -> Result<()> {
         out.flush()?;
     }
     Ok(())
+}
+
+fn exact_items(method: &str, r: &mut Value) -> Vec<Value> {
+    r["items"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .filter(|i| i["confidence"] == "exact")
+        .map(|i| {
+            let location = json!({"uri":i["uri"].take(),"range":i["range"].take()});
+            if matches!(method, "textDocument/documentSymbol" | "workspace/symbol") {
+                let kind = match i["kind"].as_str().unwrap_or("") {
+                    "struct" => 23,
+                    "trait" => 11,
+                    "enum" => 10,
+                    "variant" => 22,
+                    "method" => 6,
+                    "field" => 8,
+                    "constant" => 14,
+                    "type" => 5,
+                    _ => 12,
+                };
+                json!({"location":location,"kind":kind,"name":i["name"]})
+            } else {
+                location
+            }
+        })
+        .collect()
+}
+
+// Serialize one page at a time. The first pass measures the exact JSON byte
+// count, including separators only between nonempty exact-result pages.
+fn write_pages(
+    provider: &Provider,
+    method: &str,
+    mut q: Value,
+    mut page: Value,
+    cancel: &std::sync::atomic::AtomicBool,
+    out: &mut impl Write,
+) -> Result<usize> {
+    let mut written = 0usize;
+    loop {
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            break;
+        }
+        let items = exact_items(method, &mut page);
+        if !items.is_empty() {
+            let bytes = serde_json::to_vec(&items)?;
+            let inner = &bytes[1..bytes.len() - 1];
+            if written != 0 {
+                out.write_all(b",")?;
+                written = written.checked_add(1).ok_or("response length overflow")?;
+            }
+            out.write_all(inner)?;
+            written = written
+                .checked_add(inner.len())
+                .ok_or("response length overflow")?;
+        }
+        if page["nextCursor"].is_null() {
+            break;
+        }
+        q["cursor"] = page["nextCursor"].take();
+        page = provider.query_with(&q, cancel);
+    }
+    Ok(written)
 }
