@@ -7,16 +7,27 @@ use syn::{Expr, FnArg, Item, Pat, Stmt, Type};
 pub(super) struct Fields {
     pub uses: Vec<(usize, usize)>,
     pub allowed: Vec<usize>,
+    pub exported: Vec<usize>,
+    pub children: Vec<String>,
+    pub external: Vec<ChildUse>,
 }
 
-fn declared(ty: &Type) -> Option<&syn::Ident> {
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct ChildUse {
+    pub at: usize,
+    pub root: bool,
+    pub child: std::ops::Range<usize>,
+    pub name: std::ops::Range<usize>,
+}
+
+fn declared(ty: &Type) -> Option<&syn::Path> {
     let Type::Path(p) = (match ty {
         Type::Reference(r) => r.elem.as_ref(),
         other => other,
     }) else {
         return None;
     };
-    p.path.get_ident()
+    p.qself.is_none().then_some(&p.path)
 }
 
 impl Fields {
@@ -26,7 +37,14 @@ impl Fields {
             return out;
         }
         let mut structs = BTreeMap::new();
+        let mut modules = BTreeMap::new();
         for item in &file.items {
+            if let Item::Mod(m) = item {
+                modules
+                    .entry(&m.ident)
+                    .and_modify(|v| *v = false)
+                    .or_insert(m.content.is_none() && m.attrs.is_empty());
+            }
             if let Item::Struct(s) = item {
                 let start = s.ident.span().byte_range().start;
                 structs.entry(&s.ident).and_modify(|v| *v = None).or_insert(
@@ -35,18 +53,32 @@ impl Fields {
                         .all(|a| a.path().is_ident("derive") || a.path().is_ident("doc"))
                         .then_some(start),
                 );
+                if matches!(s.vis, syn::Visibility::Public(_))
+                    && structs.get(&s.ident) == Some(&Some(start))
+                {
+                    out.exported.push(start);
+                }
                 for field in &s.fields {
                     if let Some(id) = &field.ident
                         && field.attrs.is_empty()
                     {
-                        out.allowed.push(id.span().byte_range().start);
+                        let offset = id.span().byte_range().start;
+                        out.allowed.push(offset);
+                        if matches!(s.vis, syn::Visibility::Public(_))
+                            && matches!(field.vis, syn::Visibility::Public(_))
+                        {
+                            out.exported.push(offset);
+                        }
                     }
                 }
             }
         }
-        if structs.is_empty() {
-            return out;
-        }
+
+        out.children = modules
+            .into_iter()
+            .filter(|(_, ok)| *ok)
+            .map(|(id, _)| id.to_string())
+            .collect();
         for item in &file.items {
             let Item::Fn(f) = item else { continue };
             if !f.attrs.is_empty()
@@ -84,9 +116,25 @@ impl Fields {
                             && let Expr::Path(p) = e.base.as_ref()
                             && let Some(var) = p.path.get_ident()
                             && let Some(ty) = bindings.get(var)
-                            && let Some(Some(owner)) = structs.get(*ty)
                         {
-                            out.uses.push((id.span().byte_range().start, *owner));
+                            let at = id.span().byte_range().start;
+                            if let Some(local) = ty.get_ident()
+                                && let Some(Some(owner)) = structs.get(local)
+                            {
+                                out.uses.push((at, *owner));
+                            } else if ty.leading_colon.is_none()
+                                && ty.segments.len() == 3
+                                && ty.segments.iter().all(|s| s.arguments.is_empty())
+                                && (ty.segments[0].ident == "self"
+                                    || ty.segments[0].ident == "crate")
+                            {
+                                out.external.push(ChildUse {
+                                    at,
+                                    root: ty.segments[0].ident == "crate",
+                                    child: ty.segments[1].ident.span().byte_range(),
+                                    name: ty.segments[2].ident.span().byte_range(),
+                                });
+                            }
                         }
                     });
                     syn::visit::Visit::visit_expr(&mut visitor, expr);
@@ -97,7 +145,7 @@ impl Fields {
                     pat => (
                         pat,
                         match expr {
-                            Some(Expr::Struct(s)) => s.path.get_ident(),
+                            Some(Expr::Struct(s)) if s.qself.is_none() => Some(&s.path),
                             _ => None,
                         },
                     ),
