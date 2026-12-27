@@ -17,7 +17,7 @@ impl EditorProvider for RustProvider {
             language: "rust".into(),
             major: 1,
             config: serde_json::to_string(&self.target).expect("serializable target"),
-            index_version: 13,
+            index_version: 14,
             operations: if self.shared.is_some() {
                 vec![
                     Kind::Completion,
@@ -303,6 +303,58 @@ fn complete(
     let Some(part) = index.parts.get(file) else {
         return gap("module not reachable");
     };
+    if let Some((_, owner)) = part.fields.uses.iter().find(|(at, _)| *at == start) {
+        let Some(d) = part
+            .defs
+            .iter()
+            .find(|d| d.start == *owner && d.kind == crate::Kind::Struct)
+        else {
+            return gap("unresolved receiver");
+        };
+        let scope = format!("{}::#field::", d.path);
+        let skip = q
+            .cursor
+            .as_deref()
+            .unwrap_or("0")
+            .parse::<usize>()
+            .map_err(|_| Status::Stale)?;
+        let mut out = Batch {
+            partial_reason: Some(
+                "Only unconditional same-module fields of a directly typed receiver".into(),
+            ),
+            ..Default::default()
+        };
+        let mut count = 0;
+        for (owner, i) in &index.by_path {
+            if c.cancelled() {
+                return Err(Status::Cancelled);
+            }
+            let field = &owner.defs[*i];
+            if field.kind != crate::Kind::Field
+                || field.file.as_ref() != file
+                || part.fields.allowed.binary_search(&field.start).is_err()
+            {
+                continue;
+            }
+            let Some(name) = field
+                .path
+                .strip_prefix(&scope)
+                .filter(|s| s.starts_with(prefix))
+            else {
+                continue;
+            };
+            if count >= skip {
+                if out.items.len() == q.limit {
+                    out.next_cursor = Some(count.to_string());
+                    break;
+                }
+                out.items
+                    .push(completion(field, name, range, &text[start..end]));
+            }
+            count += 1;
+        }
+        return Ok(out);
+    }
     let mut refs = part.refs.at(start);
     let Some((row, path)) = refs.next() else {
         return gap("no parsed Rust path");
@@ -394,23 +446,28 @@ fn complete(
             out.next_cursor = Some(count.to_string());
             break;
         }
-        out.items.push(Entry::Completion {
-            id: format!("{}:{}:{}", d.file, d.path, d.start),
-            label: name.into(),
-            qualified_name: d.path.clone(),
-            kind: d.kind.label().into(),
-            type_name: None,
-            sort_key: d.path.clone(),
-            replace: Edit {
-                range,
-                expected: text[start..end].into(),
-                insert: name.into(),
-            },
-            imports: vec![],
-        });
+        out.items
+            .push(completion(d, name, range, &text[start..end]));
         count += 1;
     }
     Ok(out)
+}
+
+fn completion(d: &crate::Symbol, name: &str, range: Range, expected: &str) -> Entry {
+    Entry::Completion {
+        id: format!("{}:{}:{}", d.file, d.path, d.start),
+        label: name.into(),
+        qualified_name: d.path.clone(),
+        kind: d.kind.label().into(),
+        type_name: None,
+        sort_key: d.path.clone(),
+        replace: Edit {
+            range,
+            expected: expected.into(),
+            insert: name.into(),
+        },
+        imports: vec![],
+    }
 }
 
 // Built-in whitespace rule. Only syn assignment and call separator tokens, never text inside
