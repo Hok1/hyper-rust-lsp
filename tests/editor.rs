@@ -726,3 +726,79 @@ fn bare_dot_draft_is_session_scoped_and_expires() {
     rt.revoke();
     assert!(a.run(page.next.unwrap(), &c).items.is_empty());
 }
+
+#[test]
+fn bare_dot_to_definition_and_diagnostics_on_the_applied_edit() {
+    use hyper_lsp_core::hosted::Hosted;
+    let code = "struct Model{name:u8}\r\nfn read(x:&Model)->u8{/*😀*/x.}";
+    let (rt, rust) = setup(code);
+    let (p, h) = rust.connect("a", 65536).unwrap();
+    let e = Editor::new(&h, "a", &|| 1, Some(&p));
+    let c = Cancellation::default();
+    let caret = position(code, code.rfind('.').unwrap() + 1).unwrap();
+    let first = e.run(
+        e.query(
+            "dot",
+            doc(),
+            Action::Completion {
+                position: caret,
+                trigger: Some('.'),
+            },
+            5,
+        ),
+        &c,
+    );
+    assert_eq!(first.status, Status::Partial);
+    let [Entry::Completion { replace, .. }] = first.items.as_slice() else {
+        panic!("no unique field")
+    };
+    let start = byte_offset(code, replace.range.start).unwrap();
+    let end = byte_offset(code, replace.range.end).unwrap();
+    assert_eq!(&code[start..end], replace.expected);
+    assert_eq!(replace.insert, "name");
+    let mut applied = code.to_owned();
+    applied.replace_range(start..end, &replace.insert);
+    let updated = Document {
+        uri: LIB.into(),
+        version: 2,
+    };
+    rt.apply(&[Change::Edit {
+        session: "a".into(),
+        document: updated.clone(),
+        text: applied.into(),
+    }])
+    .unwrap();
+    assert_eq!(e.revalidate(&first, &c), Err(Status::Stale));
+    let diagnostics = e.run(
+        e.query(
+            "after",
+            Some(updated.clone()),
+            Action::Diagnostics(Scope::File),
+            5,
+        ),
+        &c,
+    );
+    assert_eq!(diagnostics.status, Status::Partial);
+    assert!(diagnostics.items.is_empty());
+    let r:Request=serde_json::from_value(serde_json::json!({"contract":"H1","requestId":"go","workspaceId":"w","sessionId":"a","revision":h.revision(),"document":{"uri":LIB,"version":2},"operation":"definition","position":caret})).unwrap();
+    let page = collect(&p, &h, &r, &c);
+    let hit = page.direct(&r).expect("field definition after completion");
+    assert_eq!(hit.uri, LIB);
+    assert_eq!(hit.name, "name");
+    assert_eq!(
+        hit.range.start,
+        Position {
+            line: 0,
+            character: 13
+        }
+    );
+    let hosted = Hosted::new(&h, "a", &|| 1, Some(&p));
+    let structure = hosted.structure(&hosted.query("outline", updated, None, 10), &c);
+    assert!(
+        structure
+            .items
+            .iter()
+            .any(|row| row.name == "name" && row.selection == hit.range)
+    );
+    assert_eq!(rust.parses(), 3);
+}

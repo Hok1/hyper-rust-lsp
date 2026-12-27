@@ -86,3 +86,5 @@ Core 宿主调用 `hyper_rust_lsp::core::create_provider(host, root)`，传入 `
 ### Rust field completion
 
 The editor can complete a parsed field prefix in a statement or let initializer, including calls, references and tuples. It requires a unique same-file top-level struct or a public struct in an unconditional direct child file named explicitly with self::child::Type or crate::child::Type (resolved from the current crate root even inside a sibling module) and a simple typed argument, typed local or struct literal in a free function. Only unrestricted public fields are offered across files. Results remain Partial. Nested scopes, unknown shadows, generic functions, conditional fields and dynamic receivers do not supply a proof. For a bare dot before a delimiter, one temporary parse can recover same-file fields at that exact cursor. Diagnostics still report the original syntax error. No recovered declaration enters navigation.
+
+[Rust T1/T2 编辑验收](docs/editor-acceptance.md)
