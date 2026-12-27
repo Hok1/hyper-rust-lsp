@@ -396,3 +396,57 @@ fn project_diagnostics_read_each_clean_nonresident_source_once_per_pass() {
     assert_eq!(editor.run(query(), &c).status, Status::Cancelled);
     assert_eq!(files.0.load(Ordering::Relaxed), 0);
 }
+
+#[cfg(windows)]
+#[test]
+fn memory_manifest_reuses_only_reauthorized_matching_facts() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    struct Changing(Inventory, AtomicUsize, AtomicUsize);
+    impl WorkspaceFiles for Changing {
+        fn visit(&self, c: &Cancellation, f: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+            self.0.visit(c, f)
+        }
+        fn read(&self, uri: &str) -> Result<Arc<str>> {
+            if uri == MODEL {
+                self.1.fetch_add(1, Relaxed);
+                match self.2.load(Relaxed) {
+                    1 => {
+                        let old = &self.0.0[MODEL];
+                        let new = old.replace("pub trait Render { ", "\npub trait Render {");
+                        assert_eq!(old.len(), new.len());
+                        return Ok(new.into());
+                    }
+                    2 => return Err(Error::Denied),
+                    _ => {}
+                }
+            }
+            self.0.read(uri)
+        }
+    }
+    let budget = Arc::new(Budget::new(8 << 20));
+    let rt = Runtime::new("w", ROOT, budget.clone()).unwrap();
+    let rust = SharedRust::install(&rt, ROOT, "demo", 1 << 20).unwrap();
+    let files = Arc::new(Changing(inventory(), 0.into(), 0.into()));
+    let session = rt.session("a").unwrap();
+    let (p, h) = rust
+        .bind_with_files(session.clone(), files.clone(), 65536)
+        .unwrap();
+    let q:Request=serde_json::from_value(serde_json::json!({"contract":"H1","workspaceId":"w","requestId":"alias","sessionId":"a","revision":h.revision(),"operation":"definition","document":{"uri":MAIN,"version":1},"position":{"line":2,"character":14}})).unwrap();
+    for (read, change, parses) in [(1, 0, 3), (2, 0, 3), (3, 1, 4)] {
+        files.2.store(change, Relaxed);
+        let page = collect(&p, &h, &q, &Cancellation::default());
+        let hit = page.direct(&q).unwrap();
+        assert_eq!(hit.uri, MODEL);
+        assert_eq!(hit.range.start.line, change as u32);
+        assert_eq!(files.1.load(Relaxed), read);
+        assert_eq!(rust.parses(), parses);
+        assert!(h.list().is_empty());
+    }
+    files.2.store(2, Relaxed);
+    let denied = collect(&p, &h, &q, &Cancellation::default());
+    assert!(denied.items.is_empty() && !denied.complete);
+    assert_eq!(files.1.load(Relaxed), 4);
+    assert_eq!(rust.parses(), 4);
+    drop((p, h, session));
+    assert_eq!(budget.in_use(), 0);
+}
