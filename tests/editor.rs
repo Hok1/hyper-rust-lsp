@@ -904,7 +904,8 @@ pub(crate) struct Record {pub key_id:Option<String>,pub category:String,private:
         ("send(&r.);", "category"),
     ] {
         let (rt, rust) = setup("mod api;mod caller;");
-        let source = format!("fn f(r:&crate::api::Record){{\r\n/*😀*/ {expr}\r\n}}");
+        let source =
+            format!("//! Module docs\nfn f(r:&crate::api::Record){{\r\n/*😀*/ {expr}\r\n}}");
         rt.apply(&[saved(API, model), saved(caller, &source)])
             .unwrap();
         let (p, h) = rust.connect("a", 65536).unwrap();
@@ -965,5 +966,45 @@ pub(crate) struct Record {pub key_id:Option<String>,pub category:String,private:
             hit.range.start,
             position(model, model.find(name).unwrap()).unwrap()
         );
+    }
+}
+
+#[test]
+fn child_dot_needs_authorized_unambiguous_module_and_current_ticket() {
+    for (module, valid) in [
+        ("mod api;", true),
+        ("", false),
+        ("#[cfg(other)] mod api;", false),
+    ] {
+        let code = format!("{module}\nfn f(x:&self::api::Model){{send(x.);}}");
+        let (rt, rust) = setup(&code);
+        rt.apply(&[saved(
+            API,
+            "pub struct Model{pub one:u8, pub two:u8, hidden:u8}",
+        )])
+        .unwrap();
+        let (p, h) = rust.connect("a", 65536).unwrap();
+        let e = Editor::new(&h, "a", &|| 1, Some(&p));
+        let c = Cancellation::default();
+        let page = e.run(
+            e.query(
+                "dot",
+                doc(),
+                Action::Completion {
+                    position: position(&code, code.find("x.").unwrap() + 2).unwrap(),
+                    trigger: Some('.'),
+                },
+                1,
+            ),
+            &c,
+        );
+        assert_eq!(page.status, Status::Partial);
+        if valid {
+            assert!(matches!(page.items.as_slice(),[Entry::Completion{label,..}] if label=="one"));
+            rt.revoke();
+            assert!(e.run(page.next.unwrap(), &c).items.is_empty());
+        } else {
+            assert!(page.items.is_empty());
+        }
     }
 }

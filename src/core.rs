@@ -64,7 +64,7 @@ impl RustProvider {
     }
     fn run(&self, h: &Handle, r: &Request, c: &Cancellation) -> Result<Page> {
         let q = serde_json::to_value(r).map_err(|_| Error::Invalid)?;
-        let response = self.with_snapshot(h, r, c, |engine| {
+        let response = self.with_snapshot(h, r, c, None, |engine| {
             engine.query_snapshot(&q, || c.cancelled())
         })?;
         serde_json::from_value(response).map_err(|_| Error::Invalid)
@@ -90,7 +90,7 @@ impl RustProvider {
             cursor: None,
             include_declaration: None,
         };
-        self.with_snapshot(h, &request, c, |engine| {
+        self.with_snapshot(h, &request, c, None, |engine| {
             (engine.symbol_count(), engine.is_complete())
         })
     }
@@ -99,6 +99,7 @@ impl RustProvider {
         h: &Handle,
         r: &Request,
         c: &Cancellation,
+        completion: Option<(&str, usize)>,
         query: impl FnOnce(&Provider) -> T,
     ) -> Result<T> {
         if !self.owns(h) || h.workspace != r.workspace_id {
@@ -196,7 +197,14 @@ impl RustProvider {
                     .ok_or(Error::BudgetExceeded)?;
                 Ok(snap.text)
             };
-            let index = connection.index(&r.session_id, &files, &b.engine.features, c, &read)?;
+            let index = connection.index(
+                &r.session_id,
+                &files,
+                &b.engine.features,
+                c,
+                &read,
+                completion,
+            )?;
             if manifest {
                 for (path, part) in &index.parts {
                     if let Some(text) = &part.source {

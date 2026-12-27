@@ -201,6 +201,7 @@ enum Reuse<'a> {
         &'a core::shared::Connection,
         (&'a str, &'a hyper_lsp_core::Cancellation),
         &'a SourceReader<'a>,
+        Option<(&'a str, usize)>,
     ),
 }
 
@@ -461,14 +462,21 @@ impl Index {
         }
         let part = match previous {
             Reuse::Local(index) => self.prepare(files, file, module, base, index, &files[file]),
-            Reuse::Shared(source, (id, c), read) => {
+            Reuse::Shared(source, (id, c), read, completion) => {
                 if c.cancelled() {
                     return Err(hyper_lsp_core::Error::Cancelled);
                 }
                 let text = read(file)?;
-                source
+                let mut part = source
                     .leaf(self, files, (file, &text), module, base, (id, c))?
-                    .unwrap_or_else(|| self.prepare(files, file, module, base, None, &text))
+                    .unwrap_or_else(|| self.prepare(files, file, module, base, None, &text));
+                if let Some((path, caret)) = completion
+                    && path == file
+                    && let Some(leaf) = Arc::get_mut(&mut part)
+                {
+                    leaf.activate_dot(caret, files);
+                }
+                part
             }
         };
         self.incomplete |= part.incomplete;
@@ -562,6 +570,39 @@ impl Index {
             self.attach(files, path, sub, dir, previous, false)?
         }
         Ok(())
+    }
+    // Only the transient editor projection can traverse recovered module
+    // declarations. No fabricated H1 rows or cached graph changes.
+    fn activate_dot(&mut self, caret: usize, files: &Files) {
+        if !self
+            .dot
+            .as_ref()
+            .is_some_and(|d| d.caret == caret && d.external.is_some())
+        {
+            return;
+        }
+        let Some(mut dot) = self.dot.take() else {
+            return;
+        };
+        let Some(usage) = dot.external.take() else {
+            return;
+        };
+        self.fields.external.push(usage);
+        self.fields.children = dot.children;
+        for name in &self.fields.children {
+            let dir = join(&self.base, name);
+            let choices = [format!("{dir}.rs"), join(&dir, "mod.rs")];
+            let mut found = choices.into_iter().filter(|p| files.contains_key(p));
+            let (Some(path), None) = (found.next(), found.next()) else {
+                return;
+            };
+            let sub = format!("{}::{name}", self.module);
+            self.relations
+                .get_or_insert_with(Default::default)
+                .children
+                .push((path, sub, dir));
+        }
+        self.incomplete = false;
     }
     fn prepare(
         &self,
