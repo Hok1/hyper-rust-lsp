@@ -340,6 +340,11 @@ impl Connection {
         part.module = module.into();
         part.base = base.into();
         part.tauri = context.tauri;
+        // This decoded leaf lives only for this query. The Core fact and its
+        // complete use-site table stay intact for later reference pages.
+        if !input.bind_occurrences {
+            part.refs = Default::default();
+        }
         if !part.tauri {
             for row in &mut part.refs.rows {
                 if row.kind == crate::Kind::Managed {

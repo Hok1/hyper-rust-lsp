@@ -206,6 +206,7 @@ fn join(base: &str, name: &str) -> String {
 }
 type Files = Map<String, std::sync::Arc<str>>;
 struct LeafSource {
+    bind_occurrences: bool,
     text: Arc<str>,
     analyzed: Option<hyper_lsp_core::shared::AnalyzedSnapshot>,
 }
