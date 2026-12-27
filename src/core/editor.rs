@@ -17,7 +17,7 @@ impl EditorProvider for RustProvider {
             language: "rust".into(),
             major: 1,
             config: serde_json::to_string(&self.target).expect("serializable target"),
-            index_version: 17,
+            index_version: 18,
             operations: if self.shared.is_some() {
                 vec![
                     Kind::Completion,
@@ -129,9 +129,16 @@ impl EditorProvider for RustProvider {
                 .decode_utf8()
                 .map_err(|_| Status::Error)?;
             return self
-                .with_snapshot(h, &request, c, |engine| {
-                    complete(&engine.index, &file, &snap.text, q, pos, c)
-                })
+                .with_snapshot(
+                    h,
+                    &request,
+                    c,
+                    Some((
+                        &file,
+                        byte_offset(&snap.text, pos).map_err(|_| Status::Error)?,
+                    )),
+                    |engine| complete(&engine.index, &file, &snap.text, q, pos, c),
+                )
                 .map_err(super::hosted::facts::status)?;
         }
         let page = self
@@ -303,6 +310,19 @@ fn complete(
     let Some(part) = index.parts.get(file) else {
         return gap("module not reachable");
     };
+    if start == caret
+        && text[..caret].ends_with('.')
+        && text[caret..].starts_with('.')
+        && !matches!(
+            q.action,
+            Action::Completion {
+                trigger: Some('.'),
+                ..
+            }
+        )
+    {
+        return gap("range without dot trigger");
+    }
     if let Some(dot) = part
         .dot
         .as_ref()

@@ -135,7 +135,7 @@ fn known_record(
 impl Fields {
     pub fn collect(file: &syn::File) -> Self {
         let mut out = Self::default();
-        if !file.attrs.is_empty() {
+        if file.attrs.iter().any(|a| !a.path().is_ident("doc") || !matches!(&a.meta,syn::Meta::NameValue(n) if matches!(&n.value,syn::Expr::Lit(l) if matches!(l.lit,syn::Lit::Str(_))))) {
             return out;
         }
         let scope = std::cell::OnceCell::new();
@@ -214,14 +214,11 @@ impl Fields {
                     _ => break,
                 };
                 if let Some(expr) = expr {
-                    let mut visitor = Receiver(|e: &syn::ExprField| {
-                        if e.attrs.is_empty()
-                            && let syn::Member::Named(id) = &e.member
-                            && let Expr::Path(p) = e.base.as_ref()
+                    let mut visitor = Receiver(|base: &Expr, at: usize| {
+                        if let Expr::Path(p) = base
                             && let Some(var) = p.path.get_ident()
                             && let Some(ty) = bindings.get(var)
                         {
-                            let at = id.span().byte_range().start;
                             if let Some(local) = ty.get_ident()
                                 && let Some(Some(owner)) = structs.get(local)
                             {
@@ -280,10 +277,28 @@ impl Fields {
 // Only descend through expressions that cannot introduce bindings. In
 // particular, a let chain can change the meaning of a subsequent operand.
 struct Receiver<F>(F);
-impl<'ast, F: FnMut(&syn::ExprField)> syn::visit::Visit<'ast> for Receiver<F> {
+impl<'ast, F: FnMut(&Expr, usize)> syn::visit::Visit<'ast> for Receiver<F> {
     fn visit_expr(&mut self, e: &'ast Expr) {
         match e {
-            Expr::Field(field) => (self.0)(field),
+            Expr::Field(field) => {
+                if field.attrs.is_empty()
+                    && let syn::Member::Named(id) = &field.member
+                {
+                    (self.0)(&field.base, id.span().byte_range().start);
+                }
+            }
+            // While replacing a field before a method chain, the two dots
+            // form a valid range. Record only the gap before a named call.
+            Expr::Range(r) => {
+                if r.attrs.is_empty()
+                    && let syn::RangeLimits::HalfOpen(dots) = &r.limits
+                    && let (Some(left), Some(right)) = (&r.start, &r.end)
+                    && begins_with_call(right)
+                {
+                    (self.0)(left, dots.spans[0].byte_range().end);
+                }
+                return;
+            }
             Expr::Call(_)
             | Expr::MethodCall(_)
             | Expr::Paren(_)
@@ -307,6 +322,19 @@ impl<'ast, F: FnMut(&syn::ExprField)> syn::visit::Visit<'ast> for Receiver<F> {
     fn visit_block(&mut self, _: &'ast syn::Block) {}
 }
 
+fn begins_with_call(mut e: &Expr) -> bool {
+    loop {
+        e = match e {
+            Expr::Try(t) => &t.expr,
+            Expr::MethodCall(m) => &m.receiver,
+            Expr::Call(c) => {
+                return matches!(c.func.as_ref(),Expr::Path(p) if p.path.get_ident().is_some());
+            }
+            _ => return false,
+        }
+    }
+}
+
 // Keep recovered names out of the H1 definition/reference tables. A
 // completion repair is evidence for one caret only, never a valid file.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -314,6 +342,8 @@ pub(super) struct Dot {
     pub caret: usize,
     pub owner: String,
     pub names: Vec<String>,
+    pub external: Option<ChildUse>,
+    pub children: Vec<String>,
 }
 
 impl Dot {
@@ -348,6 +378,15 @@ impl Dot {
         }
         let ast = syn::parse_file(&repaired).ok()?;
         let fields = Fields::collect(&ast);
+        if let Some(usage) = fields.external.into_iter().find(|u| u.at == caret) {
+            return Some(Self {
+                caret,
+                owner: String::new(),
+                names: vec![],
+                external: Some(usage),
+                children: fields.children,
+            });
+        }
         let (_, owner) = fields.uses.iter().find(|(at, _)| *at == caret)?;
         let model = ast.items.iter().find_map(|item| match item {
             Item::Struct(s) if s.ident.span().byte_range().start == *owner => Some(s),
@@ -369,6 +408,8 @@ impl Dot {
         names.dedup();
         Some(Self {
             caret,
+            external: None,
+            children: vec![],
             owner: model.ident.to_string(),
             names,
         })

@@ -76,3 +76,5 @@ Rust facts v15 add unconditional module names and offsets for explicitly qualifi
 Rust facts v16 cache a completion-only projection for an unfinished field in an otherwise parseable document. The original parse and one recovery attempt count separately. Paging reuses the projection. Invalid syntax stays incomplete.
 
 Rust facts v17 record same-crate field visibility for explicit child paths. The receiver still requires a unique declaration in the authorized module graph. An unconditional grouped import of both Serde derives and a recognized derive list can establish the narrow rename_all camelCase case. Ambiguous imports, local serde modules, unknown attributes and conditional fields do not establish this proof. No macro expansion or wire-name substitution is performed. This is Partial completion evidence only.
+
+Rust facts v18 retain the explicit receiver and unconditional module declarations for an unfinished field. Only the transient completion query for that exact document and caret can use them. H1 and Hosted keep the original source. A method suffix after two dots requires an explicit dot trigger.

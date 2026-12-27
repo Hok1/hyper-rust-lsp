@@ -83,7 +83,7 @@ impl SharedRust {
         let workspace = rt.scope().to_owned();
         let spec = Analysis {
             provider: "rust".into(),
-            version: 17,
+            version: 18,
             config: if target.is_some() {
                 serde_json::json!([workspace, root, library, target, "neutral-main-v1"])
             } else {
@@ -231,8 +231,9 @@ impl Connection {
         features: &Arc<Features>,
         c: &Cancellation,
         read: &crate::SourceReader,
+        completion: Option<(&str, usize)>,
     ) -> Result<Arc<Index>> {
-        let reuse = crate::Reuse::Shared(self, (id, c), read);
+        let reuse = crate::Reuse::Shared(self, (id, c), read, completion);
         // Bound the depth of module traversal on the host thread. A fallback
         // parser always runs on an isolated stack, even for a small crate.
         let index = if files.len() <= 32 {
