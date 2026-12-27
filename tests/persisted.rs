@@ -407,3 +407,63 @@ fn elastic_dense_file_survives_restart_edit_and_full_structure_paging() {
         }
     }
 }
+
+#[test]
+fn split_impl_outline_rebuilds_after_version_change_then_reopens_without_parsing() {
+    let dir = Scratch::new("split-impl");
+    let budget = Arc::new(Budget::new(8 << 20));
+    let code = "struct Host; impl Host {fn a(){}} impl Host {fn b(){}}";
+    {
+        // Seed a prior-version key only. An attempted decode of this sentinel
+        // as current facts must fail rather than accidentally pass the test.
+        let rt = dir.open(&budget);
+        let rust = SharedRust::install(&rt, ROOT, "pair_api", 1 << 20).unwrap();
+        let mut previous = rust.analysis().clone();
+        previous.version -= 1;
+        rt.install(previous.clone(), 4096, |_, _, _| Ok(vec![0]))
+            .unwrap();
+        rt.apply(&[saved(LIB, code)]).unwrap();
+        let session = rt.session("old").unwrap();
+        let view = session.view(&previous, LIB).unwrap();
+        session.facts(&view, &Cancellation::default()).unwrap();
+        assert_eq!(rt.cache_stats().unwrap().writes, 1);
+    }
+    let mut ids = None;
+    for warm in [false, true] {
+        let rt = dir.open(&budget);
+        let rust = SharedRust::install(&rt, ROOT, "pair_api", 1 << 20).unwrap();
+        rt.apply(&[
+            saved(LIB, code),
+            saved("file:///pair/api/Cargo.toml", "[package]\nname='pair-api'"),
+        ])
+        .unwrap();
+        let (p, h) = rust.connect("a", 65536).unwrap();
+        let v = Hosted::new(&h, "a", &|| 1, Some(&p));
+        let page = v.structure(
+            &v.query(
+                "check",
+                Document {
+                    uri: LIB.into(),
+                    version: 1,
+                },
+                None,
+                10,
+            ),
+            &Cancellation::default(),
+        );
+        assert_eq!(page.status, Status::Ok);
+        assert_eq!(page.items.len(), 5);
+        assert_eq!(page.items[4].name, "b");
+        assert_eq!(
+            page.items[4].parent_id.as_ref(),
+            Some(&page.items[3].symbol_id)
+        );
+        let current: Vec<_> = page.items.into_iter().map(|row| row.symbol_id).collect();
+        if let Some(expected) = ids.replace(current.clone()) {
+            assert_eq!(current, expected);
+        }
+        assert_eq!(rust.parses(), usize::from(!warm));
+        assert_eq!(rt.cache_stats().unwrap().hits, u64::from(warm));
+        assert_eq!(rt.cache_stats().unwrap().writes, u64::from(!warm));
+    }
+}

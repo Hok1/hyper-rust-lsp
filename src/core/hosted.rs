@@ -262,20 +262,46 @@ impl<'a> File<'a> {
                 .any(|k| a.path().is_ident(k))
         });
     }
+    // Separate inherent impls can legally have identical headers. Use their
+    // associated names, independent of source order, positions and bodies.
+    fn inherent_key(&self, item: &Item) -> Checked<Option<u64>> {
+        let Item::Impl(block) = item else {
+            return Ok(None);
+        };
+        if block.trait_.is_some() {
+            return Ok(None);
+        }
+        let mut members = Vec::new();
+        for member in &block.items {
+            check(self.cancel)?;
+            let (kind, ident) = match member {
+                syn::ImplItem::Fn(f) => ("fn", &f.sig.ident),
+                syn::ImplItem::Const(c) => ("const", &c.ident),
+                syn::ImplItem::Type(t) => ("type", &t.ident),
+                _ => continue,
+            };
+            members.push(digest((kind, ident.to_string())));
+        }
+        members.sort_unstable();
+        Ok(Some(digest(members)))
+    }
     fn add(
         &mut self,
         node: &impl Spanned,
         name: &syn::Ident,
         kind: &str,
         parent: Option<&str>,
-        header: &str,
+        (header, block_key): (&str, Option<u64>),
         sig: Option<&Signature>,
     ) -> Checked<String> {
         check(self.cancel)?;
-        let normalized = header
+        let mut normalized = header
             .parse::<proc_macro2::TokenStream>()
             .map(|t| t.to_string())
             .unwrap_or_else(|_| header.to_owned());
+        if let Some(key) = block_key {
+            normalized.push_str(&format!("\0{key:016x}"));
+        }
         let id = format!(
             "rust:{:016x}",
             digest((
@@ -332,7 +358,14 @@ impl<'a> File<'a> {
         for field in fields {
             self.attrs(&field.attrs);
             if let Some(name) = &field.ident {
-                self.add(field, name, "field", Some(parent), self.slice(field), None)?;
+                self.add(
+                    field,
+                    name,
+                    "field",
+                    Some(parent),
+                    (self.slice(field), None),
+                    None,
+                )?;
             }
         }
         Ok(())
@@ -377,7 +410,7 @@ impl<'a> File<'a> {
                         &f.sig.ident,
                         "function",
                         parent,
-                        self.signature(&f.vis, &f.sig),
+                        (self.signature(&f.vis, &f.sig), None),
                         Some(&f.sig),
                     )?;
                     continue;
@@ -398,7 +431,14 @@ impl<'a> File<'a> {
                 .map_or(r.start, |a| a.span().byte_range().end);
             let header = self.text[start..end.map_or(r.end, |e| e.byte_range().start)].trim();
             let row = self.model.rows.len();
-            let id = self.add(item, name, kind, parent, header, None)?;
+            let id = self.add(
+                item,
+                name,
+                kind,
+                parent,
+                (header, self.inherent_key(item)?),
+                None,
+            )?;
             if self.model.rows.len() == row {
                 continue;
             }
@@ -420,7 +460,7 @@ impl<'a> File<'a> {
                             &variant.ident,
                             "variant",
                             Some(&id),
-                            self.slice(variant),
+                            (self.slice(variant), None),
                             None,
                         )?;
                         self.fields(&variant.fields, &variant_id)?;
@@ -435,7 +475,7 @@ impl<'a> File<'a> {
                                 &f.sig.ident,
                                 "method",
                                 Some(&id),
-                                self.signature(&syn::Visibility::Inherited, &f.sig),
+                                (self.signature(&syn::Visibility::Inherited, &f.sig), None),
                                 Some(&f.sig),
                             )?;
                         } else {
@@ -452,7 +492,7 @@ impl<'a> File<'a> {
                                 &f.sig.ident,
                                 "method",
                                 Some(&id),
-                                self.signature(&f.vis, &f.sig),
+                                (self.signature(&f.vis, &f.sig), None),
                                 Some(&f.sig),
                             )?;
                         } else {

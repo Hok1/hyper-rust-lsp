@@ -84,3 +84,5 @@ An explicit crate-qualified field can be independent of unrelated pending module
 Rust facts v19 apply known target and feature conditions to named struct fields in H1. Unresolved cfg and cfg_attr on the record or field keep field definitions and references partial, even when a references request omits the declaration. No new target facts are inferred. The pre-selection completion proof remains conservative about annotated fields.
 
 Rust facts v20 reuse verified field cfg for member completion on valid and repaired receivers. Unresolved conditions, cfg_attr and other field attributes remain excluded. Conditional fields cannot establish an unconditional cross-module definition when the graph is incomplete. Earlier facts are rebuilt on demand.
+
+Rust facts v21 distinguish inherent impl blocks with the same header by their sorted associated names and kinds. Reordering blocks or editing method bodies preserves identity. Adding or removing members can change the block and child IDs. Identical blocks without distinguishing members remain ambiguous. The first authorized read rebuilds earlier facts. Subsequent clean reopens reuse v21.
