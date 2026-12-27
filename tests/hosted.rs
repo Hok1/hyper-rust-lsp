@@ -353,3 +353,49 @@ fn inner_attributes_belong_to_the_body_not_the_header() {
     assert_eq!(rows[3].parent_id.as_ref(), Some(&rows[2].symbol_id));
     assert_eq!(rows[3].selection.start, pos(6, 7));
 }
+
+#[test]
+fn split_inherent_impls_keep_every_method_and_stable_parents_across_pages() {
+    let outline = |order: Vec<usize>, body: &str| {
+        let mut code = String::from("pub struct Host;\n");
+        for i in order {
+            code.push_str(&format!(
+                "impl Host {{ pub fn action{i}(&self) {{ {body} }} }}\n"
+            ));
+        }
+        let (p, h) = setup(&[("Cargo.toml", CARGO), (LIB, &code)]);
+        let hosted = Hosted::new(&h, "s", &|| 1, Some(&p));
+        let c = Cancellation::default();
+        let mut next = Some(hosted.query("start", doc(LIB), None, 37));
+        let mut rows = Vec::new();
+        while let Some(q) = next {
+            let page = hosted.structure(&q, &c);
+            assert_eq!(page.status, Status::Ok, "{:?}", page.reason);
+            next = page.next_query("more");
+            rows.extend(page.items);
+        }
+        assert_eq!(rows.len(), 515);
+        let mut ids = std::collections::BTreeSet::new();
+        let mut methods = std::collections::BTreeMap::new();
+        for pair in rows[1..].chunks_exact(2) {
+            let (parent, method) = (&pair[0], &pair[1]);
+            assert_eq!(parent.signature.as_deref(), Some("impl Host"));
+            assert!(ids.insert(&parent.symbol_id));
+            assert!(ids.insert(&method.symbol_id));
+            assert_eq!(method.parent_id.as_ref(), Some(&parent.symbol_id));
+            assert_eq!(parent.range.start.line, method.selection.start.line);
+            assert!(
+                methods
+                    .insert(
+                        method.name.clone(),
+                        (parent.symbol_id.clone(), method.symbol_id.clone())
+                    )
+                    .is_none()
+            );
+        }
+        methods
+    };
+    let first = outline((0..257).collect(), "");
+    assert!(first.contains_key("action256"));
+    assert_eq!(first, outline((0..257).rev().collect(), "let _ = 1;"));
+}
