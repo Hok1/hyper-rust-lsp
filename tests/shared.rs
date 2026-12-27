@@ -1301,3 +1301,91 @@ fn cfg_field_definition_and_references_require_an_active_declaration() {
         }
     }
 }
+
+#[test]
+fn child_availability_controls_field_and_trait_coverage_without_reparsing_parent() {
+    use hyper_lsp_core::editor::{Action, Editor, Entry};
+    let (rt, rust, _) = setup();
+    let child = "file:///demo/src/worker.rs";
+    let source = "mod worker; pub trait Work {}\nstruct State { value:u8 }\nfn read(x:&State){sink(x.value);}\nfn run(){worker::send(1,2);}";
+    rt.apply(&[saved(LIB, source)]).unwrap();
+    let (p, h) = rust.connect("a", 65536).unwrap();
+    let cancel = Cancellation::default();
+    let check = |present: bool| {
+        let (mut r, page) = definition(&p, &h, LIB, 2, 25);
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(
+            page.items[0].range.start,
+            Position {
+                line: 1,
+                character: 15
+            }
+        );
+        assert_eq!(page.direct(&r).is_some(), present);
+        assert_eq!(page.complete, present);
+        r.operation = Operation::References;
+        r.include_declaration = Some(false);
+        let refs = collect(&p, &h, &r, &cancel);
+        assert_eq!(refs.complete, present);
+        assert_eq!(refs.items.len(), 1);
+        assert_eq!(
+            refs.items[0].range.start,
+            Position {
+                line: 2,
+                character: 25
+            }
+        );
+        r.position = Some(Position {
+            line: 0,
+            character: 22,
+        });
+        for op in [Operation::Implementation, Operation::References] {
+            r.operation = op;
+            let hits = collect(&p, &h, &r, &cancel);
+            assert_eq!(hits.complete, present);
+            assert_eq!(hits.items.len(), usize::from(present));
+            if present {
+                assert_eq!(hits.items[0].uri, child);
+            }
+        }
+        let e = Editor::new(&h, "a", &|| 1, Some(&p));
+        let ask = |action| e.run(e.query("editor", Some(doc(1)), action, 10), &cancel);
+        let hover = ask(Action::Hover(Position {
+            line: 2,
+            character: 25,
+        }));
+        assert_eq!(
+            matches!(hover.items.as_slice(), [Entry::Hover { .. }]),
+            present
+        );
+        let signature = ask(Action::SignatureHelp(Position {
+            line: 3,
+            character: 24,
+        }));
+        assert_eq!(
+            matches!(
+                signature.items.as_slice(),
+                [Entry::SignatureHelp {
+                    active_parameter: Some(1),
+                    ..
+                }]
+            ),
+            present
+        );
+        if !present {
+            assert_eq!(page.status, Status::Partial);
+            assert_eq!(hover.status, Status::Partial);
+            assert_eq!(signature.status, Status::Partial);
+        }
+    };
+    check(false);
+    rt.apply(&[saved(
+        child,
+        "struct Job; impl crate::Work for Job {} pub fn send(a:u8,b:u8){}",
+    )])
+    .unwrap();
+    check(true);
+    rt.apply(&[Change::Deleted { uri: child.into() }]).unwrap();
+    check(false);
+    assert_eq!(rust.parses(), 2);
+}
