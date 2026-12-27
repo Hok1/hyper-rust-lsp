@@ -95,13 +95,13 @@ pub(in crate::core) struct Diagnostics {
 fn check_returns(ast: &syn::File, c: &Cancellation) -> Checked<Vec<ReturnMismatch>> {
     use syn::{Expr, ReturnType, Stmt, Type};
     let mut problems = Vec::new();
-    if !ast.attrs.is_empty() {
+    if !ast.attrs.iter().all(crate::literal_doc) {
         return Ok(problems);
     }
     for item in &ast.items {
         check(c)?;
         let syn::Item::Fn(f) = item else { continue };
-        if !f.attrs.is_empty() {
+        if !f.attrs.iter().all(crate::literal_doc) {
             continue;
         }
         let expected = match &f.sig.output {

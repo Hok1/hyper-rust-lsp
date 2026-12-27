@@ -1066,3 +1066,18 @@ fn literal_docs_do_not_suppress_proven_returns_or_reuse_stale_diagnostics() {
     rt.revoke();
     assert!(e.run(current.next.unwrap(), &c).items.is_empty());
 }
+
+#[test]
+fn inner_cfg_or_computed_docs_still_block_return_diagnostics() {
+    for prefix in ["#![cfg(unknown)]", "#![doc = include_str!(\"absent\")]"] {
+        let (_rt, rust) = setup(&format!("{prefix}\n/// docs\nfn unchecked(){{true}}"));
+        let (p, h) = rust.connect("a", 65536).unwrap();
+        let e = Editor::new(&h, "a", &|| 1, Some(&p));
+        let page = e.run(
+            e.query("opaque", doc(), Action::Diagnostics(Scope::File), 10),
+            &Cancellation::default(),
+        );
+        assert_eq!(page.status, Status::Partial);
+        assert!(page.items.is_empty());
+    }
+}

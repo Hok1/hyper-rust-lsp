@@ -137,7 +137,7 @@ fn known_record(
 impl Fields {
     pub fn collect(file: &syn::File, active: crate::config::Active<'_>) -> Self {
         let mut out = Self::default();
-        if file.attrs.iter().any(|a| !a.path().is_ident("doc") || !matches!(&a.meta,syn::Meta::NameValue(n) if matches!(&n.value,syn::Expr::Lit(l) if matches!(l.lit,syn::Lit::Str(_))))) {
+        if !file.attrs.iter().all(crate::literal_doc) {
             return out;
         }
         let scope = std::cell::OnceCell::new();
