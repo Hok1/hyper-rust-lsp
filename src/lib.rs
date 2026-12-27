@@ -193,7 +193,11 @@ fn join(base: &str, name: &str) -> String {
     parts.join("/")
 }
 type Files = Map<String, std::sync::Arc<str>>;
-type SourceReader<'a> = dyn Fn(&str) -> hyper_lsp_core::Result<Arc<str>> + Sync + 'a;
+struct LeafSource {
+    text: Arc<str>,
+    analyzed: Option<hyper_lsp_core::shared::AnalyzedSnapshot>,
+}
+type SourceReader<'a> = dyn Fn(&str, bool) -> hyper_lsp_core::Result<LeafSource> + Sync + 'a;
 #[derive(Clone, Copy)]
 enum Reuse<'a> {
     Local(Option<&'a Index>),
@@ -466,10 +470,10 @@ impl Index {
                 if c.cancelled() {
                     return Err(hyper_lsp_core::Error::Cancelled);
                 }
-                let text = read(file)?;
+                let input = read(file, self.configured_target)?;
                 let mut part = source
-                    .leaf(self, files, (file, &text), module, base, (id, c))?
-                    .unwrap_or_else(|| self.prepare(files, file, module, base, None, &text));
+                    .leaf(self, files, (file, &input), module, base, (id, c))?
+                    .unwrap_or_else(|| self.prepare(files, file, module, base, None, &input.text));
                 if let Some((path, caret)) = completion
                     && path == file
                     && let Some(leaf) = Arc::get_mut(&mut part)

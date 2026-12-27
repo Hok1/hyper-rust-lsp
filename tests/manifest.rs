@@ -131,6 +131,22 @@ fn broken_nonresident_module_parses_once_and_stays_partial() {
 #[cfg(all(windows, feature = "sqlite"))]
 #[test]
 fn released_cross_crate_facts_reopen_and_recheck_text() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Counted(Inventory, AtomicUsize, std::sync::atomic::AtomicBool);
+    impl WorkspaceFiles for Counted {
+        fn visit(&self, c: &Cancellation, f: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+            self.0.visit(c, f)
+        }
+        fn read(&self, uri: &str) -> Result<Arc<str>> {
+            if uri.ends_with(".rs") {
+                if uri == MODEL && self.2.load(Ordering::Relaxed) {
+                    return Err(Error::Denied);
+                }
+                self.1.fetch_add(1, Ordering::Relaxed);
+            }
+            self.0.read(uri)
+        }
+    }
     let dir = std::env::temp_dir().join(format!("rust-manifest-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
     for (pass, expected, hits) in [(0, 3, 0), (1, 0, 3), (2, 1, 2)] {
@@ -139,13 +155,20 @@ fn released_cross_crate_facts_reopen_and_recheck_text() {
         let rust = SharedRust::install(&rt, ROOT, "demo", 1 << 20).unwrap();
         let mut files = inventory();
         if pass == 2 {
-            files.0.insert(MODEL.into(), "\npub trait Render {}".into());
+            let before = &files.0[MODEL];
+            let changed = before.replace("pub trait Render { ", "\npub trait Render {");
+            assert_eq!(changed.len(), before.len());
+            files.0.insert(MODEL.into(), changed.into());
         }
+        let files = Arc::new(Counted(files, AtomicUsize::default(), false.into()));
         let (p, h) = rust
-            .bind_with_files(rt.session("a").unwrap(), Arc::new(files), 65536)
+            .bind_with_files(rt.session("a").unwrap(), files.clone(), 65536)
             .unwrap();
         let q:Request=serde_json::from_value(serde_json::json!({"contract":"H1","workspaceId":"w","requestId":"alias","sessionId":"a","revision":h.revision(),"operation":"definition","document":{"uri":MAIN,"version":1},"position":{"line":2,"character":14}})).unwrap();
+        let start = std::time::Instant::now();
         let page = collect(&p, &h, &q, &Cancellation::default());
+        let reads = files.1.load(Ordering::Relaxed);
+        eprintln!("pass {pass} reads {reads} elapsed {:?}", start.elapsed());
         let hit = page.direct(&q).unwrap();
         assert_eq!(hit.uri, MODEL);
         if pass == 2 {
@@ -155,6 +178,67 @@ fn released_cross_crate_facts_reopen_and_recheck_text() {
         assert_eq!(rt.cache_stats().unwrap().hits, hits);
         assert_eq!(q.revision, h.revision());
         assert!(h.list().is_empty());
+        // Three Rust leaves plus original/target/revalidation in each
+        // of the two independent Core Delivery guards.
+        assert_eq!(reads, 9);
+        if pass == 2 {
+            let c = Cancellation::default();
+            c.cancel();
+            assert_eq!(collect(&p, &h, &q, &c).status, Status::Cancelled);
+            let session = rt.session("draft").unwrap();
+            rt.apply(&[Change::Edit {
+                session: "draft".into(),
+                document: Document {
+                    uri: MODEL.into(),
+                    version: 2,
+                },
+                text: "\n\npub trait Render {}".into(),
+            }])
+            .unwrap();
+            assert_eq!(
+                collect(&p, &h, &q, &Cancellation::default())
+                    .direct(&q)
+                    .unwrap()
+                    .range
+                    .start
+                    .line,
+                1
+            );
+            let (draft, dh) = rust.bind_with_files(session, files.clone(), 65536).unwrap();
+            let mut request = q.clone();
+            request.session_id = "draft".into();
+            request.revision = dh.revision();
+            let result = collect(&draft, &dh, &request, &Cancellation::default());
+            assert_eq!(result.direct(&request).unwrap().range.start.line, 2);
+            rt.apply(&[Change::Edit {
+                session: "draft".into(),
+                document: Document {
+                    uri: MODEL.into(),
+                    version: 3,
+                },
+                text: "pub trait Render {}".into(),
+            }])
+            .unwrap();
+            assert_eq!(
+                collect(&draft, &dh, &request, &Cancellation::default()).status,
+                Status::Stale
+            );
+            files.2.store(true, Ordering::Relaxed);
+            let denied = collect(&p, &h, &q, &Cancellation::default());
+            assert!(!denied.complete && denied.items.is_empty());
+            files.2.store(false, Ordering::Relaxed);
+            rt.revoke();
+            assert!(
+                collect(&p, &h, &q, &Cancellation::default())
+                    .items
+                    .is_empty()
+            );
+            assert!(
+                collect(&draft, &dh, &request, &Cancellation::default())
+                    .items
+                    .is_empty()
+            );
+        }
     }
     std::fs::remove_dir_all(dir).unwrap();
 }

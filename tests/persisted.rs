@@ -467,3 +467,105 @@ fn split_impl_outline_rebuilds_after_version_change_then_reopens_without_parsing
         assert_eq!(rt.cache_stats().unwrap().writes, u64::from(!warm));
     }
 }
+
+#[test]
+fn authorized_nonresident_pages_reopen_edit_and_revoke() {
+    use hyper_lsp_core::shared::WorkspaceFiles;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const CARGO: &str = "file:///pair/api/Cargo.toml";
+    const OTHER: &str = "file:///pair/api/src/other.rs";
+    struct Input {
+        body: Arc<str>,
+        reads: AtomicUsize,
+        other: AtomicUsize,
+    }
+    impl WorkspaceFiles for Input {
+        fn visit(&self, _: &Cancellation, f: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+            for uri in [CARGO, LIB, MODEL, OTHER] {
+                f(uri)?;
+            }
+            Ok(())
+        }
+        fn read(&self, uri: &str) -> Result<Arc<str>> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            match uri {
+                CARGO => Ok("[package]\nname='pair-api'".into()),
+                LIB => Ok("pub fn hit(){} mod model; mod other;".into()),
+                MODEL => Ok(self.body.clone()),
+                OTHER => {
+                    self.other.fetch_add(1, Ordering::Relaxed);
+                    Ok("pub fn unrelated(){}".into())
+                }
+                _ => Err(Error::Missing),
+            }
+        }
+    }
+    for cached in [false, true] {
+        let dir = Scratch::new("authorized-pages");
+        for pass in 0..3 {
+            let budget = Arc::new(Budget::new(100_000_000));
+            let rt = if cached {
+                dir.open(&budget)
+            } else {
+                Runtime::new("w", ROOT, budget.clone()).unwrap()
+            };
+            let rust = SharedRust::install(&rt, ROOT, "pair_api", 2_000_000).unwrap();
+            let files = Arc::new(Input {
+                body: format!(
+                    "fn call(){{{}\n{}}}",
+                    if pass == 2 { "\n" } else { " " },
+                    "crate::hit();\n".repeat(401)
+                )
+                .into(),
+                reads: AtomicUsize::default(),
+                other: AtomicUsize::default(),
+            });
+            let (p, h) = rust
+                .bind_with_files(rt.session("a").unwrap(), files.clone(), 65536)
+                .unwrap();
+            let mut req: Request =serde_json::from_value(serde_json::json!({
+                "contract":"H1","workspaceId":"w","sessionId":"a","revision":h.revision(),"requestId":"page","operation":"references",
+                "document":{"uri":LIB,"version":1},"position":{"line":0,"character":7},"limit":200,"includeDeclaration":false
+            })).unwrap();
+            let start = Instant::now();
+            let mut rows = 0;
+            let mut pages = 0;
+            loop {
+                let page = collect(&p, &h, &req, &Cancellation::default());
+                assert_eq!(page.status, Status::Ok);
+                pages += 1;
+                for row in page.items {
+                    assert_eq!(row.uri, MODEL);
+                    assert_eq!(row.range.start.line, rows + 1 + u32::from(pass == 2));
+                    rows += 1;
+                }
+                let Some(cursor) = page.next_cursor else {
+                    break;
+                };
+                req.cursor = Some(cursor);
+            }
+            let other = files.other.load(Ordering::Relaxed);
+            let reads = files.reads.load(Ordering::Relaxed);
+            eprintln!(
+                "manifest cached={cached} pass={pass} pages={pages} rows={rows} elapsed={:?} reads={reads} other={other} parses={} peak={} retained={}",
+                start.elapsed(),
+                rust.parses(),
+                budget.peak(),
+                budget.in_use()
+            );
+            assert_eq!((pages, rows), (3, 401));
+            assert!(h.list().is_empty());
+            if cached {
+                let expected = [3, 0, 1][pass];
+                assert_eq!(rust.parses(), expected);
+                assert_eq!(rt.cache_stats().unwrap().hits, 9 - expected as u64);
+            }
+            if pass == 2 {
+                rt.revoke();
+                let denied = collect(&p, &h, &req, &Cancellation::default());
+                assert!(denied.items.is_empty() && !denied.complete);
+            }
+            assert_eq!(other, pages);
+        }
+    }
+}
