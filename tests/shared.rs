@@ -1159,3 +1159,66 @@ fn unrelated_pending_cfg_cannot_hide_an_explicit_sibling_field() {
         }
     }
 }
+
+#[test]
+fn cfg_field_definition_and_references_require_an_active_declaration() {
+    use hyper_rust_lsp::core::TrustedLibraryTarget;
+    for trusted in [false, true] {
+        let (rt, plain, _) = setup();
+        let rust = if trusted {
+            SharedRust::install_with_targets(
+                &rt,
+                ROOT,
+                "demo",
+                2_000_000,
+                &[TrustedLibraryTarget {
+                    source: "fixture".into(),
+                    package: "demo".into(),
+                    library: "demo".into(),
+                    triple: "x86_64-pc-windows-msvc".into(),
+                    target_os: "windows".into(),
+                    windows: true,
+                    test: true,
+                    features: None,
+                }],
+            )
+            .unwrap()
+        } else {
+            plain
+        };
+        let (p, h) = rust.connect("a", 65536).unwrap();
+        for (prefix, attrs, expected) in [
+            ("", "#[cfg(other)]", None),
+            ("", "#[cfg_attr(other,cfg(windows))]", None),
+            ("#[cfg(other)]", "", None),
+            ("", "#[cfg(windows)]", trusted.then_some(true)),
+            ("", "#[cfg(not(windows))]", trusted.then_some(false)),
+            ("", "#[cfg(windows)] #[cfg(feature=\"other\")]", None),
+            ("", "", Some(true)),
+        ] {
+            let code = format!(
+                "{prefix}struct Packet{{{attrs} value:u8}}\nfn read(x:&Packet){{use_value(x.value);}}"
+            );
+            rt.apply(&[saved(LIB, &code)]).unwrap();
+            let col = code.lines().nth(1).unwrap().find("x.value").unwrap() as u32 + 2;
+            let (mut r, page) = definition(&p, &h, LIB, 1, col);
+            match expected {
+                None => {
+                    assert_eq!(page.status, Status::Partial, "{code}");
+                    assert!(page.direct(&r).is_none());
+                    assert_eq!(page.items.len(), 1);
+                }
+                Some(true) => assert_eq!(page.direct(&r).unwrap().name, "value"),
+                Some(false) => assert!(page.items.is_empty()),
+            }
+            r.operation = Operation::References;
+            r.include_declaration = Some(false);
+            let refs = collect(&p, &h, &r, &Cancellation::default());
+            assert_eq!(refs.items.len(), usize::from(expected != Some(false)));
+            if expected.is_none() {
+                assert_eq!(refs.status, Status::Partial);
+                assert!(!refs.complete);
+            }
+        }
+    }
+}
