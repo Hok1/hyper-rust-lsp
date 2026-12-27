@@ -1126,7 +1126,14 @@ impl Index {
     }
 }
 impl Index {
-    fn lookup(&self, files: &Files, file: &str, q: &Value) -> Vec<Symbol> {
+    fn lookup(
+        &self,
+        files: &Files,
+        file: &str,
+        q: &Value,
+        symbol_offset: usize,
+        symbol_count: usize,
+    ) -> Vec<Symbol> {
         if q["operation"] == "workspaceSymbol" {
             let term = q["query"].as_str().unwrap_or("").to_lowercase();
             return self
@@ -1140,6 +1147,8 @@ impl Index {
                             .to_lowercase()
                             .contains(&term)
                 })
+                .skip(symbol_offset)
+                .take(symbol_count)
                 .cloned()
                 .collect();
         }
@@ -1147,7 +1156,14 @@ impl Index {
             return self
                 .parts
                 .get(file)
-                .map(|p| p.defs.clone())
+                .map(|p| {
+                    p.defs
+                        .iter()
+                        .skip(symbol_offset)
+                        .take(symbol_count)
+                        .cloned()
+                        .collect()
+                })
                 .unwrap_or_default();
         }
         let Some(text) = files.get(file) else {

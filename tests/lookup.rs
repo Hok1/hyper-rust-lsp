@@ -47,6 +47,10 @@ fn every_symbol_in_order_and_continuation_expires() {
     let mut p = provider();
     let mut q = query();
     assert_eq!(scan(&p, q.clone(), true, true), 10_001);
+    let mut document = q.clone();
+    document["operation"] = json!("documentSymbol");
+    document["document"] = json!({"uri":URI,"version":1});
+    assert_eq!(scan(&p, document, true, true), 10_001);
     q["cursor"] = p.query(&q)["nextCursor"].clone();
     assert!(q["cursor"].is_string());
     assert_eq!(
@@ -102,4 +106,48 @@ fn sample_symbol_pages() {
             );
         }
     }
+}
+
+#[test]
+#[ignore = "manual Core lease sample on the same source, not a process measurement"]
+fn sample_core_leases() {
+    use hyper_lsp_core::{shared::Runtime, *};
+    use hyper_rust_lsp::core::SharedRust;
+    use std::sync::Arc;
+    let root = "file:///large/";
+    let budget = Arc::new(Budget::new(100_000_000));
+    let rt = Runtime::new("W", root, budget.clone()).unwrap();
+    let rust = SharedRust::install(&rt, root, "large", 2_000_000).unwrap();
+    let save = |uri: &str, text: &str| Change::Saved {
+        uri: uri.into(),
+        text: text.into(),
+    };
+    rt.apply(&[
+        save("file:///large/Cargo.toml", "[package]\nname='large'"),
+        save(URI, &source()),
+    ])
+    .unwrap();
+    let (p, h) = rust.connect("a", 4_000_000).unwrap();
+    let mut req: Request = serde_json::from_value(query()).unwrap();
+    req.revision = h.revision();
+    let mut rows = 0;
+    loop {
+        let page = collect(&p, &h, &req, &Cancellation::default());
+        assert_eq!(page.status, Status::Ok);
+        rows += page.items.len();
+        if rows == 200 || page.next_cursor.is_none() {
+            eprintln!(
+                "lookup shared_rows={rows} lease_peak={} retained={} parses={}",
+                budget.peak(),
+                budget.in_use(),
+                rust.parses()
+            );
+        }
+        req.cursor = page.next_cursor;
+        if req.cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(rows, 10_001);
+    assert_eq!(rust.parses(), 1);
 }
