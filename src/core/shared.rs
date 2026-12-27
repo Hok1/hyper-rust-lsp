@@ -412,7 +412,7 @@ impl Connection {
                         (true, false) => flat,
                         (false, true) => nested,
                         _ => {
-                            part.incomplete = true;
+                            eprintln!("module {flat} {nested}");part.incomplete = true;
                             return false;
                         }
                     };

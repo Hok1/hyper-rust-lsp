@@ -468,11 +468,11 @@ impl Index {
         previous: Reuse<'_>,
         parallel: bool,
     ) -> hyper_lsp_core::Result<()> {
-        if self.parts.contains_key(file) {
+        if self.parts.contains_key(file) { eprintln!("duplicate {file}");
             self.incomplete = true;
             return Ok(());
         }
-        if !files.contains_key(file) {
+        if !files.contains_key(file) { eprintln!("missing {file}");
             self.incomplete = true;
             return Ok(());
         }
@@ -495,7 +495,7 @@ impl Index {
                 part
             }
         };
-        self.incomplete |= part.incomplete;
+        if part.incomplete { eprintln!("incomplete {file}"); } self.incomplete |= part.incomplete;
         self.pending_modules |= part.pending_modules;
         self.relations_mut()
             .private

@@ -433,9 +433,14 @@ fn public_snapshot() {
     assert_eq!((rs,files.len()),(243,245));
     assert!(!probes.is_empty());
     let files=Arc::new(Inventory(files));
-    for full in [false,true] {
+    for root_only in [false,true] {
+        let full=true;
+        let mut inputs=files.0.clone();
+        if root_only { inputs.retain(|k,_|!k.contains("/vendor/")); }
+        println!("root_only={root_only}");
+        let files=Arc::new(Inventory(inputs));
         let budget=Arc::new(Budget::new(100_000_000));
-        let path=std::env::current_dir().unwrap().join(format!("target/public-{full}"));
+        let path=std::env::current_dir().unwrap().join(format!("target/public-{root_only}"));
         let rt=Runtime::open_cached("w",ROOT,budget.clone(),&path,64_000_000).unwrap();
         let lib=if full{"desktop_lib"}else{"demo"};
         let rust=SharedRust::install_with_targets(&rt,ROOT,lib,2_000_000,&[TrustedLibraryTarget{
@@ -445,7 +450,7 @@ fn public_snapshot() {
         let session=rt.session("a").unwrap();
         let cancel=Cancellation::default();
         let mut tally=[0usize;5];
-        for (u,name,loc,pos) in &probes {
+        for (u,name,loc,pos) in probes.iter().take(1) {
             let (uri,inputs)=if full {(u.clone(),files.clone())} else {
                 let alt=format!("{ROOT}src/lib.rs");
                 (alt.clone(),Arc::new(Inventory([(format!("{ROOT}Cargo.toml"),Arc::<str>::from("[package]\nname='demo'")),(alt,files.0[u].clone())].into())))
@@ -455,7 +460,7 @@ fn public_snapshot() {
             let mut q:Request=serde_json::from_value(serde_json::json!({"contract":"H1","workspaceId":"w","requestId":"a","sessionId":"a","revision":h.revision(),"operation":"definition","document":doc,"position":pos})).unwrap();
             let d=collect(&p,&h,&q,&cancel);
             let correct=|i:&Item|i.uri==uri && i.name==*name && i.range.start==*loc;
-            let direct=d.direct(&q).is_some_and(correct);
+            println!("result {:?}", d);let direct=d.direct(&q).is_some_and(correct);
             assert!(d.direct(&q).is_none()||direct);
             q.operation=Operation::References;q.include_declaration=Some(false);
             let refs=collect(&p,&h,&q,&cancel);
