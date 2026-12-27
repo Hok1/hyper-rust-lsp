@@ -396,3 +396,77 @@ fn project_diagnostics_read_each_clean_nonresident_source_once_per_pass() {
     assert_eq!(editor.run(query(), &c).status, Status::Cancelled);
     assert_eq!(files.0.load(Ordering::Relaxed), 0);
 }
+
+#[test]
+fn public_snapshot() {
+    use hyper_rust_lsp::core::TrustedLibraryTarget;
+    use hyper_lsp_core::editor::{Action,Editor,Entry};
+    let mut files = BTreeMap::new();
+    let mut probes = vec![];
+    let mut rs = 0;
+    for path in std::fs::read_to_string("snapshot.txt").unwrap().lines() {
+        let uri=format!("{ROOT}{path}");
+        let mut code=std::fs::read_to_string(format!("public/desktop/src-tauri/{path}")).unwrap();
+        if path.ends_with(".rs") {
+            rs+=1;
+            if path.starts_with("src/") {
+                let parsed=syn::parse_file(&code).unwrap_or_else(|e|panic!("{path}: {e}"));
+                for it in parsed.items {
+                    let syn::Item::Struct(s)=it else {continue};
+                    for f in s.fields {
+                        if !f.attrs.iter().any(|a| matches!(&a.meta,syn::Meta::List(l) if l.path.is_ident("cfg") && l.tokens.to_string()=="windows")){continue}
+                        let Some(id)=f.ident else {continue};
+                        let start=id.span().start();
+                        let loc=Position{line:(start.line-1) as u32,character:code.lines().nth(start.line-1).unwrap().chars().take(start.column).map(|c|c.len_utf16() as u32).sum()};
+                        let row=format!("fn snapshot_probe_{}(x:&{}){{sink(x.{id});}}",probes.len(),s.ident);
+                        code.push('\n');
+                        let pos=Position{line:code.matches('\n').count() as u32,character:row.find("x.").unwrap() as u32+2};
+                        code.push_str(&row);
+                        probes.push((uri.clone(),id.to_string(),loc,pos));
+                    }
+                }
+            }
+        }
+        files.insert(uri,Arc::<str>::from(code));
+    }
+    println!("inventory rs={rs} total={} probes={}",files.len(),probes.len());
+    assert_eq!((rs,files.len()),(243,245));
+    assert!(!probes.is_empty());
+    let files=Arc::new(Inventory(files));
+    for full in [false,true] {
+        let budget=Arc::new(Budget::new(100_000_000));
+        let path=std::env::current_dir().unwrap().join(format!("target/public-{full}"));
+        let rt=Runtime::open_cached("w",ROOT,budget.clone(),&path,64_000_000).unwrap();
+        let lib=if full{"desktop_lib"}else{"demo"};
+        let rust=SharedRust::install_with_targets(&rt,ROOT,lib,2_000_000,&[TrustedLibraryTarget{
+            source:"rustc".into(),package:if full{"desktop"}else{"demo"}.into(),library:lib.into(),
+            triple:"x86_64-pc-windows-msvc".into(),target_os:"windows".into(),windows:true,test:true,features:None
+        }]).unwrap();
+        let session=rt.session("a").unwrap();
+        let cancel=Cancellation::default();
+        let mut tally=[0usize;5];
+        for (u,name,loc,pos) in &probes {
+            let (uri,inputs)=if full {(u.clone(),files.clone())} else {
+                let alt=format!("{ROOT}src/lib.rs");
+                (alt.clone(),Arc::new(Inventory([(format!("{ROOT}Cargo.toml"),Arc::<str>::from("[package]\nname='demo'")),(alt,files.0[u].clone())].into())))
+            };
+            let (p,h)=rust.bind_with_files(session.clone(),inputs,16_000_000).unwrap();
+            let doc=Document{uri:uri.clone(),version:1};
+            let mut q:Request=serde_json::from_value(serde_json::json!({"contract":"H1","workspaceId":"w","requestId":"a","sessionId":"a","revision":h.revision(),"operation":"definition","document":doc,"position":pos})).unwrap();
+            let d=collect(&p,&h,&q,&cancel);
+            let correct=|i:&Item|i.uri==uri && i.name==*name && i.range.start==*loc;
+            let direct=d.direct(&q).is_some_and(correct);
+            assert!(d.direct(&q).is_none()||direct);
+            q.operation=Operation::References;q.include_declaration=Some(false);
+            let refs=collect(&p,&h,&q,&cancel);
+            let editor=Editor::new(&h,"a",&||1,Some(&p));
+            let hover=editor.run(editor.query("h",Some(doc.clone()),Action::Hover(*pos),10),&cancel);
+            let dot=editor.run(editor.query("c",Some(doc),Action::Completion{position:*pos,trigger:Some('.')},100),&cancel);
+            let result=[d.items.iter().any(correct),direct,refs.items.iter().any(|i|i.uri==uri&&i.range.start==*pos),hover.items.iter().any(|i|matches!(i,Entry::Hover{source,..} if source.document.uri==uri && source.range.start==*loc)),dot.items.iter().any(|i|matches!(i,Entry::Completion{label,..} if label==name))];
+            println!("field full={full} {u} {name} {:?} {:?} {result:?}",d.status,refs.status);
+            for (i,v) in result.iter().enumerate(){tally[i]+=usize::from(*v);}
+        }
+        println!("snapshot full={full} tally={tally:?} parses={} peak={}",rust.parses(),budget.peak());
+    }
+}
+
