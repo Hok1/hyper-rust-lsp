@@ -1685,3 +1685,33 @@ fn explicit_sibling_call_requires_a_closed_public_binding() {
         assert!(!refs.complete);
     }
 }
+
+#[test]
+fn clean_handoff_reuses_saved_definition_and_structure_without_the_draft() {
+    let (rt, rust, budget) = setup();
+    let session = rt.session("host").unwrap();
+    {
+        let (p, h) = rust.bind(session.clone(), 65536).unwrap();
+        query(&p, &h, "host", 1, "go");
+    }
+    rt.apply(&[Change::Edit {
+        session: "host".into(),
+        document: doc(2),
+        text: BASE.replace("go", "up").into(),
+    }])
+    .unwrap();
+    let (p, h) = rust.bind(session.clone(), 65536).unwrap();
+    query(&p, &h, "host", 2, "up");
+    let c = Cancellation::default();
+    let generation = || h.revision();
+    let old = Hosted::new(&h, "host", &generation, Some(&p));
+    let ticket = old.query("old", doc(2), None, 1);
+    let next = session.replace_clean(session.revision(), &c).unwrap();
+    let denied = old.structure(&ticket, &c);
+    assert!(denied.items.is_empty() && !denied.complete);
+    let (fresh, handle) = rust.bind(next, 65536).unwrap();
+    query(&fresh, &handle, "host", 1, "go");
+    assert_eq!(rust.parses(), 2);
+    drop((p, h, session, fresh, handle));
+    assert_eq!(budget.in_use(), 0);
+}
