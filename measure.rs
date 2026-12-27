@@ -48,7 +48,7 @@ fn public_snapshot(){
  let doc=Document{uri:uri.clone(),version};
  let q:Request=serde_json::from_value(serde_json::json!({"contract":"H1","workspaceId":"w","requestId":"def","sessionId":"a","revision":h.revision(),"operation":"definition","document":doc,"position":pos})).unwrap();
  let editor=Editor::new(&h,"a",&||1,Some(&p));
- for n in 0..if mode=="seed"{1}else if phase=="equal" || mode=="reopen"{2}else{21}{
+ for n in 0..if mode=="seed"{1}else if phase=="equal"{2}else{21}{
  let stats=||rt.cache_stats().unwrap_or_default();
  let b=stats();let parses=rust.parses();files.1.store(0,Relaxed);hyper_rust_lsp::Meter::report();
  let t=Instant::now();
