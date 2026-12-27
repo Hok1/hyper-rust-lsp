@@ -390,7 +390,12 @@ impl<'a> File<'a> {
             };
             self.attrs(attrs);
             let r = item.span().byte_range();
-            let start = attrs.last().map_or(r.start, |a| a.span().byte_range().end);
+            // syn also stores inner attributes here, after the opening brace.
+            // Only outer attributes precede the declaration header.
+            let start = attrs
+                .iter()
+                .rfind(|a| matches!(a.style, syn::AttrStyle::Outer))
+                .map_or(r.start, |a| a.span().byte_range().end);
             let header = self.text[start..end.map_or(r.end, |e| e.byte_range().start)].trim();
             let row = self.model.rows.len();
             let id = self.add(item, name, kind, parent, header, None)?;

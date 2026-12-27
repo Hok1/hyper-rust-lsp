@@ -335,3 +335,21 @@ fn input_lease_bounds_both_callbacks() {
     assert_eq!(v.structure(&q, &c).status, Status::BudgetExceeded);
     assert_eq!(v.relations(&q, &c).status, Status::BudgetExceeded);
 }
+
+#[test]
+fn inner_attributes_belong_to_the_body_not_the_header() {
+    let code = "#[allow(dead_code)]\npub mod api {\n//! 😀 inner docs\npub struct S;\nimpl S {\n#![allow(dead_code)]\npub fn run(&self) {}\n}\n}";
+    let (p, h) = setup(&[("Cargo.toml", CARGO), (LIB, code)]);
+    let v = Hosted::new(&h, "s", &|| 1, Some(&p));
+    let page = v.structure(
+        &v.query("inner", doc(LIB), None, 20),
+        &Cancellation::default(),
+    );
+    assert_eq!(page.status, Status::Ok, "{:?}", page.reason);
+    let rows = &page.items;
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0].signature.as_deref(), Some("pub mod api"));
+    assert_eq!(rows[2].signature.as_deref(), Some("impl S"));
+    assert_eq!(rows[3].parent_id.as_ref(), Some(&rows[2].symbol_id));
+    assert_eq!(rows[3].selection.start, pos(6, 7));
+}
