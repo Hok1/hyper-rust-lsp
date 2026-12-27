@@ -457,3 +457,62 @@ fn return_shape_ignores_unproven_and_valid_bodies() {
     assert_eq!(page.status, Status::Partial);
     assert!(page.items.is_empty());
 }
+
+#[test]
+fn fields_require_a_proven_local_receiver() {
+    for (body, valid) in [
+        ("fn f(x:&Model){x.na}", true),
+        ("fn f(){let x:Model=make();let _=x.na;}", true),
+        ("fn f(){let x=Model{name:1,native:2};x.na}", true),
+        ("fn f(x:Model){let x=make();x.na}", false),
+        ("fn f(x:Model){let (x,)=make();x.na}", false),
+        ("fn f(x:Model){let _=|x| x.na;}", false),
+        ("fn f<Model>(x:Model){x.na}", false),
+        ("fn f(x:&dyn Trait){x.na}", false),
+        ("fn f(x:Model){#[cfg(test)] let x=make();x.na}", false),
+        ("fn f(x:Model){use elsewhere::Model;x.na}", false),
+        ("fn f(x:Model){shadow!();x.na}", false),
+    ] {
+        let code = format!(
+            "struct Model{{name:u8,native:u8,#[cfg(other)] nascent:u8}} struct Other{{nasty:u8}}\n{body}"
+        );
+        let (_rt, rust) = setup(&code);
+        let (p, h) = rust.connect("a", 65536).unwrap();
+        let e = Editor::new(&h, "a", &|| 1, Some(&p));
+        let mut ticket = Some(e.query(
+            "fields",
+            doc(),
+            Action::Completion {
+                position: pos((body.find(".na").unwrap() + 3) as u32),
+                trigger: None,
+            },
+            1,
+        ));
+        let mut labels = vec![];
+        while let Some(t) = ticket {
+            let page = e.run(t, &Cancellation::default());
+            assert_eq!(page.status, Status::Partial, "{body}");
+            for item in page.items {
+                let Entry::Completion {
+                    label,
+                    replace,
+                    kind,
+                    ..
+                } = item
+                else {
+                    panic!()
+                };
+                assert_eq!(kind, "field");
+                assert_eq!(replace.expected, "na");
+                labels.push(label);
+            }
+            ticket = page.next;
+        }
+        if valid {
+            assert_eq!(labels, ["name", "native"], "{body}");
+        } else {
+            assert!(labels.is_empty(), "{body}");
+        }
+        assert_eq!(rust.parses(), 1);
+    }
+}
