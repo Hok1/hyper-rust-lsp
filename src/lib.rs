@@ -1,4 +1,5 @@
 mod bounded;
+mod fields;
 pub use bounded::bounded_crate;
 mod adapter;
 mod config;
@@ -127,6 +128,7 @@ struct Index {
     #[serde(skip)]
     tauri: bool,
     configured_target: bool,
+    fields: fields::Fields,
     refs: Occurrences,
 
     defs: Vec<Symbol>,
@@ -645,6 +647,7 @@ impl Index {
                 .by_crate
                 .get(module.split("::").next().unwrap().trim_end_matches("#bin"))
         });
+        self.fields = fields::Fields::collect(&ast);
         if target.is_some() || features.is_some() {
             config::select(&mut ast.items, config::Active { features, target });
         }

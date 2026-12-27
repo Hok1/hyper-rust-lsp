@@ -82,3 +82,7 @@ Core 宿主调用 `hyper_rust_lsp::core::create_provider(host, root)`，传入 `
 内置 default 格式化仅调整赋值和调用实参分隔符的水平空白。保留宏体、字符串、换行、尾逗号与选区外文本，不启动 rustfmt。
 
 文件、受影响文件和项目诊断按文件返回首个 syn 解析错误。语法有效时，检查无属性顶层自由函数的直接 return 和尾表达式。仅报告单元类型或显式元组与字面量、纯字面量元组或空返回不匹配的情况。诊断可在文件内分页，不提供猜测性修复。项目模式要求绑定完整授权清单，按清单顺序分页扫描所有已授权的 .rs 文件，包括未挂载模块。宿主需读取到最后一页，缺少类型检查时始终为 Partial，不清空完整问题集。仅对相邻 let 且插入分号后全文件能通过语法解析的情况提供同文件修复。诊断 ID 和范围须同时匹配，应用前由宿主再次验证原文与版本。
+
+### Rust field completion
+
+The editor can complete a parsed field prefix in a direct expression statement or let initializer. It requires a unique same-file top-level struct and a simple typed argument, typed local or struct literal in a free function. Results remain Partial. Nested scopes, unknown shadows, generic functions, conditional fields and dynamic receivers do not supply a proof. A bare dot without a parsed member is unsupported.
