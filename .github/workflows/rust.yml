@@ -1,7 +1,7 @@
 name: Public source comparison
 on:
   push:
-    branches: [release/rust-public-owner-47]
+    branches: [release/rust-owner-47]
 permissions:
   contents: read
 jobs:
