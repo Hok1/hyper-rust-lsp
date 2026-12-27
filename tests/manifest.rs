@@ -271,3 +271,44 @@ fn project_diagnostics_resume_inside_file_and_continue_to_next_document() {
         ]
     );
 }
+
+#[test]
+fn project_diagnostics_read_each_clean_nonresident_source_once_per_pass() {
+    use hyper_lsp_core::editor::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct Files(AtomicUsize);
+    impl WorkspaceFiles for Files {
+        fn visit(&self, _: &Cancellation, f: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+            for i in 0..257 {
+                f(&format!("{ROOT}src/file{i:03}.rs"))?;
+            }
+            Ok(())
+        }
+        fn read(&self, _: &str) -> Result<Arc<str>> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok("fn clean() {}".into())
+        }
+    }
+
+    let rt = Runtime::new("w", ROOT, Arc::new(Budget::new(8 << 20))).unwrap();
+    let rust = SharedRust::install(&rt, ROOT, "demo", 1 << 20).unwrap();
+    let files = Arc::new(Files::default());
+    let (p, h) = rust
+        .bind_with_files(rt.session("a").unwrap(), files.clone(), 65536)
+        .unwrap();
+    let editor = Editor::new(&h, "a", &|| 1, Some(&p));
+    let c = Cancellation::default();
+    let query = || editor.query("diagnose", None, Action::Diagnostics(Scope::Project), 10);
+    for _ in 0..2 {
+        let page = editor.run(query(), &c);
+        assert_eq!(page.status, Status::Partial);
+        assert!(page.items.is_empty() && page.next.is_none());
+        assert_eq!(files.0.swap(0, Ordering::Relaxed), 257);
+        assert!(h.list().is_empty());
+    }
+    c.cancel();
+    assert_eq!(editor.run(query(), &c).status, Status::Cancelled);
+    assert_eq!(files.0.load(Ordering::Relaxed), 0);
+}
