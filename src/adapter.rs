@@ -431,18 +431,32 @@ impl Provider {
             locations = &dep.index;
             defs = found;
         }
-        let ambiguous = matches!(
-            q["operation"].as_str(),
-            Some("typeDefinition" | "definition" | "hover")
-        ) && (index.candidate(&defs, file, &files[file], &q["position"])
-            || defs.len() > 1
-            || defs.iter().any(|d| {
-                if std::ptr::eq(self, origin) {
-                    index.uncertain(d, file, &files[file], &q["position"])
-                } else {
-                    locations.relations().conditional.contains(&d.path)
-                }
-            }));
+        // A references query can omit the declaration entirely. Check the
+        // resolved input field rather than only the returned occurrence rows.
+        let conditional_field = q["operation"] == "references"
+            && index
+                .offset_at(file, &files[file], &q["position"])
+                .is_some_and(|offset| {
+                    index.paths_at(file, offset).iter().any(|path| {
+                        path.rsplit_once("::#field::").is_some_and(|(owner, _)| {
+                            let conditional = &index.relations().conditional;
+                            conditional.contains(path) || conditional.contains(owner)
+                        })
+                    })
+                });
+        let ambiguous = conditional_field
+            || matches!(
+                q["operation"].as_str(),
+                Some("typeDefinition" | "definition" | "hover")
+            ) && (index.candidate(&defs, file, &files[file], &q["position"])
+                || defs.len() > 1
+                || defs.iter().any(|d| {
+                    if std::ptr::eq(self, origin) {
+                        index.uncertain(d, file, &files[file], &q["position"])
+                    } else {
+                        locations.relations().conditional.contains(&d.path)
+                    }
+                }));
         let conditional_impl = |d: &Symbol| {
             q["operation"] == "implementation"
                 && index.parts[d.file.as_ref()]

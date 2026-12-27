@@ -17,7 +17,7 @@ impl EditorProvider for RustProvider {
             language: "rust".into(),
             major: 1,
             config: serde_json::to_string(&self.target).expect("serializable target"),
-            index_version: 18,
+            index_version: 19,
             operations: if self.shared.is_some() {
                 vec![
                     Kind::Completion,

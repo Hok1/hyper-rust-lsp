@@ -87,7 +87,22 @@ pub(crate) fn select(items: &mut Vec<Item>, active: Active<'_>) {
             Item::Fn(x) => &mut x.attrs,
             Item::Const(x) => &mut x.attrs,
             Item::Type(x) => &mut x.attrs,
-            Item::Struct(x) => &mut x.attrs,
+            Item::Struct(x) => {
+                if let syn::Fields::Named(fields) = &mut x.fields
+                    && fields
+                        .named
+                        .iter()
+                        .any(|f| f.attrs.iter().any(|a| a.path().is_ident("cfg")))
+                {
+                    fields.named = std::mem::take(&mut fields.named)
+                        .into_pairs()
+                        .filter_map(|mut pair| {
+                            select_attrs(&mut pair.value_mut().attrs, active).then_some(pair)
+                        })
+                        .collect();
+                }
+                &mut x.attrs
+            }
             Item::Trait(x) => &mut x.attrs,
             Item::Enum(x) => &mut x.attrs,
             Item::Use(x) => &mut x.attrs,
@@ -101,19 +116,23 @@ pub(crate) fn select(items: &mut Vec<Item>, active: Active<'_>) {
             }
             _ => return true,
         };
-        let mut enabled = true;
-        attrs.retain(|a| {
-            if !a.path().is_ident("cfg") {
-                return true;
-            }
-            if let Ok(meta) = a.parse_args::<Meta>()
-                && let Some(value) = eval(&meta, active)
-            {
-                enabled &= value;
-                return false;
-            }
-            true
-        });
-        enabled
+        select_attrs(attrs, active)
     });
+}
+
+fn select_attrs(attrs: &mut Vec<syn::Attribute>, active: Active<'_>) -> bool {
+    let mut enabled = true;
+    attrs.retain(|a| {
+        if !a.path().is_ident("cfg") {
+            return true;
+        }
+        if let Ok(meta) = a.parse_args::<Meta>()
+            && let Some(value) = eval(&meta, active)
+        {
+            enabled &= value;
+            return false;
+        }
+        true
+    });
+    enabled
 }
