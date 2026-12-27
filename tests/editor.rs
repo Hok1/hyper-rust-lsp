@@ -1020,7 +1020,15 @@ fn literal_docs_do_not_suppress_proven_returns_or_reuse_stale_diagnostics() {
     let first = e.run(ask(), &c);
     assert_eq!(first.status, Status::Partial);
     let verify = |items: &[Entry], expected: &str| {
-        let [Entry::Diagnostic { rule, location, fix_ids, .. }] = items else {
+        let [
+            Entry::Diagnostic {
+                rule,
+                location,
+                fix_ids,
+                ..
+            },
+        ] = items
+        else {
             panic!("missing documented return diagnostic");
         };
         assert_eq!(rule, "rust.return-shape");
@@ -1039,7 +1047,10 @@ fn literal_docs_do_not_suppress_proven_returns_or_reuse_stale_diagnostics() {
     let old = e.run(ask(), &c).next.unwrap();
     rt.apply(&[Change::Edit {
         session: "a".into(),
-        document: Document { version: 2, ..doc().unwrap() },
+        document: Document {
+            version: 2,
+            ..doc().unwrap()
+        },
         text: "//! docs\nfn first(){}".into(),
     }])
     .unwrap();
