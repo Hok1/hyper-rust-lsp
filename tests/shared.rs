@@ -1419,14 +1419,29 @@ fn local_field_proof_survives_only_unrelated_pending_modules() {
         ("#[cfg(other)] mod model;", record, false),
         ("mod model; mod missing;", record, false),
         ("mod model;", "#[other] struct Packet { value:u8 }", false),
-        ("mod model;", "struct Packet { #[cfg(other)] value:u8 }", false),
-        ("mod model;", "struct Packet { value:u8, #[cfg(other)] value:u8 }", false),
-        ("mod model;", "use unknown::*; struct Packet { value:u8 }", false),
+        (
+            "mod model;",
+            "struct Packet { #[cfg(other)] value:u8 }",
+            false,
+        ),
+        (
+            "mod model;",
+            "struct Packet { value:u8, #[cfg(other)] value:u8 }",
+            false,
+        ),
+        (
+            "mod model;",
+            "use unknown::*; struct Packet { value:u8 }",
+            false,
+        ),
         ("mod model;", record, true),
     ] {
         let code = format!("{decl}\nfn read(x:&Packet){{sink(x.value);}}");
         rt.apply(&[
-            saved("file:///demo/Cargo.toml", "[package]\nname='demo'\n[dependencies]\nunknown='1'"),
+            saved(
+                "file:///demo/Cargo.toml",
+                "[package]\nname='demo'\n[dependencies]\nunknown='1'",
+            ),
             saved(LIB, "mod api; #[cfg(other)] mod unrelated {}"),
             saved("file:///demo/src/api.rs", parent),
             saved(path, &code),
@@ -1434,7 +1449,11 @@ fn local_field_proof_survives_only_unrelated_pending_modules() {
         .unwrap();
         let character = code.lines().nth(1).unwrap().find("value").unwrap() as u32;
         let (mut q, page) = definition(&p, &h, path, 1, character);
-        assert_eq!(page.direct(&q).is_some(), expected, "{parent} {decl} {page:?}");
+        assert_eq!(
+            page.direct(&q).is_some(),
+            expected,
+            "{parent} {decl} {page:?}"
+        );
         let editor = Editor::new(&h, "a", &|| 1, Some(&p));
         let hover = editor.run(
             editor.query(
@@ -1445,11 +1464,17 @@ fn local_field_proof_survives_only_unrelated_pending_modules() {
             ),
             &Cancellation::default(),
         );
-        assert_eq!(matches!(hover.items.as_slice(), [Entry::Hover { .. }]), expected);
+        assert_eq!(
+            matches!(hover.items.as_slice(), [Entry::Hover { .. }]),
+            expected
+        );
         if expected {
             let hit = page.direct(&q).unwrap();
             assert_eq!(hit.uri, path);
-            assert_eq!(hit.range.start.character, decl.find("value").unwrap() as u32);
+            assert_eq!(
+                hit.range.start.character,
+                decl.find("value").unwrap() as u32
+            );
             q.operation = Operation::References;
             let refs = collect(&p, &h, &q, &Cancellation::default());
             assert_eq!(refs.status, Status::Partial);

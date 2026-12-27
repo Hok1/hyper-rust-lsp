@@ -1271,12 +1271,80 @@ impl Index {
         matches!(imports.next(), Some((_, prefix, _, false)) if prefix.strip_suffix("::")==Some(owner))
             && imports.next().is_none()
     }
+    // A resolved field on a named local record does not depend on declarations
+    // in unrelated pending modules. Prove every external module edge from
+    // original (pre-cfg) facts, not just the final file and spelling.
+    fn independent_local_field(&self, file: &str, text: &str, pos: &Value, d: &Symbol) -> bool {
+        let part = &self.parts[file];
+        if !part.configured_target
+            || part.fields.allowed.binary_search(&d.start).is_err()
+            || self.relations().conditional.contains(&d.path)
+        {
+            return false;
+        }
+        let Some(offset) = self.offset_at(file, text, pos) else {
+            return false;
+        };
+        let Some((row, path)) = part.refs.at(offset).next() else {
+            return false;
+        };
+        let Some((owner, member)) = d.path.rsplit_once("::#field::") else {
+            return false;
+        };
+        if path != d.path
+            || text.get(d.start..d.end) != Some(member)
+            || text.get(row.start as usize..row.end as usize) != Some(member)
+            || self.relations().aliases.contains_key(owner)
+        {
+            return false;
+        }
+        let mut records = part
+            .defs
+            .iter()
+            .filter(|s| s.kind.is_type() && s.path == owner);
+        let Some(record) = records.next() else {
+            return false;
+        };
+        if record.kind != Kind::Struct
+            || records.next().is_some()
+            || !part
+                .fields
+                .uses
+                .contains(&(row.start as usize, record.start))
+        {
+            return false;
+        }
+        let mut module = part.module.as_str();
+        let mut child: Option<&str> = None;
+        loop {
+            let mut matches = self.parts.values().filter(|p| p.module == module);
+            let Some(current) = matches.next() else {
+                return false;
+            };
+            if matches.next().is_some() || !current.configured_target {
+                return false;
+            }
+            if let Some(name) = child
+                && !current.fields.children.iter().any(|c| c == name)
+            {
+                return false;
+            }
+            let Some((parent, name)) = module.rsplit_once("::") else {
+                return true;
+            };
+            child = Some(name);
+            module = parent;
+        }
+    }
     // A pending module elsewhere cannot change an explicit crate::child::Type
     // when both participating files are unconditional, unique root children.
     // Require original, non-recovered field evidence at both ends.
     fn independent_field(&self, file: &str, text: &str, pos: &Value, d: &Symbol) -> bool {
-        if d.kind != Kind::Field || d.file.as_ref() == file {
+        if d.kind != Kind::Field {
             return false;
+        }
+        if d.file.as_ref() == file {
+            return self.independent_local_field(file, text, pos, d);
         }
         let caller = &self.parts[file];
         let target = &self.parts[d.file.as_ref()];
