@@ -891,3 +891,79 @@ fn crate_visible_record_preserves_rust_field_names_and_checks_helper_scope() {
         }
     }
 }
+
+#[test]
+fn sibling_dot_edit_survives_method_suffix_and_navigates_to_the_field() {
+    let caller = "file:///example/src/caller.rs";
+    let model = r#"use serde::{Serialize,Deserialize};
+#[derive(Clone,Serialize,Deserialize)]
+#[serde(rename_all="camelCase")]
+pub(crate) struct Record {pub key_id:Option<String>,pub category:String,private:u8,#[cfg(other)] pub hidden:u8}"#;
+    for (expr, name) in [
+        ("let v=r..as_deref().ok_or(())?;", "key_id"),
+        ("send(&r.);", "category"),
+    ] {
+        let (rt, rust) = setup("mod api;mod caller;");
+        let source = format!("fn f(r:&crate::api::Record){{\r\n/*😀*/ {expr}\r\n}}");
+        rt.apply(&[saved(API, model), saved(caller, &source)])
+            .unwrap();
+        let (p, h) = rust.connect("a", 65536).unwrap();
+        let e = Editor::new(&h, "a", &|| 1, Some(&p));
+        let c = Cancellation::default();
+        let at = source.find("r.").unwrap() + 2;
+        let caret = position(&source, at).unwrap();
+        let doc = |version| Document {
+            uri: caller.into(),
+            version,
+        };
+        let mut ticket = Some(e.query(
+            "dot",
+            Some(doc(1)),
+            Action::Completion {
+                position: caret,
+                trigger: Some('.'),
+            },
+            1,
+        ));
+        let mut labels = vec![];
+        let mut applied = source.clone();
+        while let Some(t) = ticket {
+            let page = e.run(t, &c);
+            assert_eq!(page.status, Status::Partial);
+            for item in page.items {
+                let Entry::Completion { label, replace, .. } = item else {
+                    panic!()
+                };
+                assert_eq!(
+                    replace.range,
+                    Range {
+                        start: caret,
+                        end: caret
+                    }
+                );
+                assert!(replace.expected.is_empty());
+                if label == name {
+                    applied.insert_str(at, &replace.insert);
+                }
+                labels.push(label);
+            }
+            ticket = page.next;
+        }
+        assert_eq!(labels, ["category", "key_id"], "{expr}");
+        assert_eq!(applied, source.replacen("r.", &format!("r.{name}"), 1));
+        rt.apply(&[Change::Edit {
+            session: "a".into(),
+            document: doc(2),
+            text: applied.into(),
+        }])
+        .unwrap();
+        let r:Request=serde_json::from_value(serde_json::json!({"contract":"H1","requestId":"go","workspaceId":"w","sessionId":"a","revision":h.revision(),"document":{"uri":caller,"version":2},"operation":"definition","position":caret})).unwrap();
+        let page = collect(&p, &h, &r, &c);
+        let hit = page.direct(&r).expect("unique field");
+        assert_eq!(hit.uri, API);
+        assert_eq!(
+            hit.range.start,
+            position(model, model.find(name).unwrap()).unwrap()
+        );
+    }
+}
