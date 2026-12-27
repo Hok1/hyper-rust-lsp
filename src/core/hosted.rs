@@ -358,7 +358,14 @@ impl<'a> File<'a> {
         for field in fields {
             self.attrs(&field.attrs);
             if let Some(name) = &field.ident {
-                self.add(field, name, "field", Some(parent), self.slice(field), None)?;
+                self.add(
+                    field,
+                    name,
+                    "field",
+                    Some(parent),
+                    (self.slice(field), None),
+                    None,
+                )?;
             }
         }
         Ok(())
