@@ -633,3 +633,66 @@ fn sibling_receiver_binds_at_crate_root_not_caller() {
         }
     }
 }
+
+#[test]
+fn bare_dot_completion_only_repairs_one_proven_receiver() {
+    for (body, valid) in [
+        ("fn f(x:&Model){/*😀*/ x.}", true),
+        ("fn f(){let x:Model=make();send(x.);}", true),
+        ("fn f(x:Model){let x=make();x.}", false),
+        ("fn f(x:Model){let _=|x| x.;}", false),
+        ("fn f(x:Model){show!(x.);}", false),
+        ("fn f(x:Model){/* x. */}", false),
+        ("fn f(x:Model){let _=\"x.\";}", false),
+        ("fn f(x:Model){x..end}", false),
+        ("fn f(x:Model){x.;let z=;}", false),
+    ] {
+        let code = format!("struct Model{{name:u8,native:u8,#[cfg(other)] hidden:u8}}\r\n{body}");
+        let (_rt, rust) = setup(&code);
+        let (p, h) = rust.connect("a", 65536).unwrap();
+        let e = Editor::new(&h, "a", &|| 1, Some(&p));
+        let caret = pos(body[..body.find("x.").unwrap() + 2].encode_utf16().count() as u32);
+        let mut ticket = Some(e.query(
+            "dot",
+            doc(),
+            Action::Completion {
+                position: caret,
+                trigger: Some('.'),
+            },
+            1,
+        ));
+        let mut labels = vec![];
+        while let Some(t) = ticket {
+            let page = e.run(t, &Cancellation::default());
+            assert_eq!(page.status, Status::Partial, "{body}");
+            for entry in page.items {
+                let Entry::Completion { label, replace, .. } = entry else {
+                    panic!()
+                };
+                assert_eq!(
+                    replace.range,
+                    Range {
+                        start: caret,
+                        end: caret
+                    }
+                );
+                assert_eq!(replace.expected, "");
+                assert_eq!(replace.insert, label);
+                labels.push(label);
+            }
+            ticket = page.next;
+        }
+        if valid {
+            assert_eq!(labels, ["name", "native"], "{body}");
+            assert_eq!(rust.parses(), 2);
+            let diagnostics = e.run(
+                e.query("syntax", doc(), Action::Diagnostics(Scope::File), 10),
+                &Cancellation::default(),
+            );
+            assert_eq!(diagnostics.items.len(), 1);
+            assert_eq!(rust.parses(), 2);
+        } else {
+            assert!(labels.is_empty(), "{body}");
+        }
+    }
+}
