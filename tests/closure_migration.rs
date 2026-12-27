@@ -12,7 +12,7 @@ fn closure_migration(){
     let rt=Runtime::open_cached("w",ROOT,budget.clone(),&path,4_000_000).unwrap();
     let rust=SharedRust::install(&rt,ROOT,"demo",1<<20).unwrap();
     let old=pass=="seed";
-    assert_eq!(rust.analysis().version,if old{22}else{23});
+    assert_eq!(rust.analysis().version,if old{std::env::var("PRIOR_VERSION").unwrap().parse().unwrap()}else{23});
     let edited=pass=="edit";
     let text="mod api; struct Outer{value:u8} fn f(x:&Outer){let g=|x:&crate::api::Inner| x.value;}";
     let docs=[
