@@ -44,4 +44,5 @@ jobs:
       - run: rustup update stable --no-self-update
       - run: rustc +stable --print cfg --target x86_64-pc-windows-msvc --test
       - run: cargo +stable fetch --locked
+      - run: cargo +stable test --locked --offline --release --features sqlite --test manifest -- --exact editor_reuses_manifest_facts_and_still_checks_access --nocapture
       - run: cargo +stable test --locked --offline --release --features sqlite --test manifest -- --exact public_snapshot --nocapture
