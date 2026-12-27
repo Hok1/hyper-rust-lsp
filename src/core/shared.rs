@@ -82,7 +82,7 @@ impl SharedRust {
         let workspace = rt.scope().to_owned();
         let spec = Analysis {
             provider: "rust".into(),
-            version: 23,
+            version: 24,
             config: if target.is_some() {
                 serde_json::json!([workspace, root, library, target, "neutral-main-v1"])
             } else {

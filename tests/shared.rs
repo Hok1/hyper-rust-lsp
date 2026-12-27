@@ -1484,3 +1484,204 @@ fn local_field_proof_survives_only_unrelated_pending_modules() {
         }
     }
 }
+
+#[test]
+fn explicit_sibling_call_requires_a_closed_public_binding() {
+    use hyper_lsp_core::editor::{Action, Editor, Entry};
+    use hyper_rust_lsp::core::TrustedLibraryTarget;
+    let (rt, _, _) = setup();
+    let rust = SharedRust::install_with_targets(
+        &rt,
+        ROOT,
+        "demo",
+        2_000_000,
+        &[TrustedLibraryTarget {
+            source: "fixture".into(),
+            package: "demo".into(),
+            library: "demo".into(),
+            triple: "x86_64-pc-windows-msvc".into(),
+            target_os: "windows".into(),
+            windows: true,
+            test: true,
+            features: None,
+        }],
+    )
+    .unwrap();
+    let caller = "file:///demo/src/caller.rs";
+    let target = "file:///demo/src/journal.rs";
+    let plain = "mod caller; mod journal;";
+    let pending = "mod caller; mod journal; #[cfg(other)] mod unrelated {}";
+    let code = "fn run(){crate::journal::save(1,2);}";
+    let public = "pub fn save(a:u8,b:u8){}";
+    let (p, h) = rust.connect("a", 65536).unwrap();
+    for (root, body, decl, missing, expected) in [
+        (plain, code, public, true, true),
+        (
+            plain,
+            code,
+            "#[inline] pub fn save(a:u8,b:u8){}",
+            true,
+            true,
+        ),
+        (
+            plain,
+            code,
+            "#![allow(dead_code)] pub fn save(a:u8,b:u8){}",
+            true,
+            true,
+        ),
+        (
+            plain,
+            "#[allow(dead_code)] fn run(){crate::journal::save(1,2);}",
+            "fn save(a:u8,b:u8){}",
+            true,
+            false,
+        ),
+        (plain, code, "fn save(a:u8,b:u8){}", true, false),
+        (
+            "#![allow(dead_code)] mod caller; mod journal;",
+            code,
+            "fn save(a:u8,b:u8){}",
+            false,
+            false,
+        ),
+        (
+            plain,
+            code,
+            "#[replace] pub fn save(a:u8,b:u8){}",
+            false,
+            false,
+        ),
+        (plain, code, "pub(crate) fn save(a:u8,b:u8){}", true, true),
+        (plain, code, "pub(super) fn save(a:u8,b:u8){}", true, true),
+        (
+            plain,
+            code,
+            "#[cfg(windows)] pub fn save(a:u8,b:u8){}",
+            true,
+            true,
+        ),
+        (
+            pending,
+            "fn run(){wrap!(crate::journal::save(1,2));}",
+            public,
+            true,
+            false,
+        ),
+        (pending, code, "fn save(a:u8,b:u8){}", true, false),
+        (
+            pending,
+            code,
+            "#[cfg(other)] pub fn save(a:u8,b:u8){}",
+            false,
+            false,
+        ),
+        (
+            pending,
+            code,
+            "#[replace] pub fn save(a:u8,b:u8){}",
+            true,
+            false,
+        ),
+        (
+            pending,
+            code,
+            "pub fn save(a:u8,b:u8){} #[cfg(other)] pub fn save(){}",
+            true,
+            false,
+        ),
+        (
+            pending,
+            code,
+            "use unknown::*; pub fn save(a:u8,b:u8){}",
+            true,
+            false,
+        ),
+        (
+            "mod caller; #[cfg(other)] mod journal;",
+            code,
+            public,
+            true,
+            false,
+        ),
+        (
+            "#[cfg(other)] mod caller; mod journal;",
+            code,
+            public,
+            true,
+            false,
+        ),
+        (
+            "mod caller; mod journal; mod absent;",
+            code,
+            public,
+            true,
+            false,
+        ),
+        (
+            pending,
+            "#[cfg(other)] fn run(){crate::journal::save(1,2);}",
+            public,
+            true,
+            false,
+        ),
+        (
+            pending,
+            "use crate::journal; fn run(){journal::save(1,2);}",
+            public,
+            true,
+            false,
+        ),
+        (pending, code, public, false, true),
+        (pending, code, public, true, true),
+    ] {
+        let manifest = if missing {
+            "[package]\nname='demo'\n[dependencies]\nunknown='1'"
+        } else {
+            "[package]\nname='demo'"
+        };
+        rt.apply(&[
+            saved("file:///demo/Cargo.toml", manifest),
+            saved(LIB, root),
+            saved(caller, body),
+            saved(target, decl),
+        ])
+        .unwrap();
+        let col = body.find("save").unwrap() as u32;
+        let (mut q, page) = definition(&p, &h, caller, 0, col);
+        assert_eq!(
+            page.direct(&q).is_some(),
+            expected,
+            "{root} {body} {decl} {page:?}"
+        );
+        let e = Editor::new(&h, "a", &|| 1, Some(&p));
+        let run = |action| {
+            e.run(
+                e.query("e", q.document.clone(), action, 10),
+                &Cancellation::default(),
+            )
+        };
+        let pos = |character| Position { line: 0, character };
+        let hover = run(Action::Hover(pos(col)));
+        let help = run(Action::SignatureHelp(pos(col + 7)));
+        if !expected {
+            assert_eq!(page.status, Status::Partial);
+            assert!(hover.items.is_empty() && help.items.is_empty());
+            continue;
+        }
+        let hit = page.direct(&q).unwrap();
+        assert_eq!(hit.uri, target);
+        assert_eq!(hit.range.start, pos(decl.find("save").unwrap() as u32));
+        assert!(
+            matches!(hover.items.as_slice(),[Entry::Hover{source,..}] if source.document.uri==target && source.range==hit.range)
+        );
+        assert!(
+            matches!(help.items.as_slice(),[Entry::SignatureHelp{active_parameter:Some(1),signatures,..}] if signatures[0].contains("save(a:u8,b:u8)"))
+        );
+        q.operation = Operation::References;
+        q.include_declaration = Some(false);
+        let refs = collect(&p, &h, &q, &Cancellation::default());
+        assert_eq!(refs.status, Status::Partial);
+        assert!(!refs.complete);
+    }
+}
