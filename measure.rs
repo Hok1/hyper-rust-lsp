@@ -62,6 +62,9 @@ fn public_snapshot(){
  for n in 0..if mode=="reopen"{1}else{repeat}{
  let stats=||rt.cache_stats().unwrap_or_default();
  let b=stats();let parses=rust.parses();files.1.store(0,Relaxed);
+ let stop=Arc::new(AtomicUsize::new(0));
+ let flag=stop.clone();
+ let sample=std::thread::spawn(move||{let mut peak=0;while flag.load(Relaxed)==0{peak=peak.max(footprint().1);std::thread::sleep(std::time::Duration::from_millis(10));}peak});
  let start=footprint();let t=Instant::now();
  let (status,hit,reason)=if phase=="def"{
  let q:Request=serde_json::from_value(serde_json::json!({"contract":"H1","workspaceId":"w","requestId":"a","sessionId":"a","revision":h.revision(),"operation":"definition","document":doc,"position":pos})).unwrap();
@@ -76,8 +79,9 @@ fn public_snapshot(){
  let ms=t.elapsed().as_secs_f64()*1000.;
  let elapsed=init.elapsed().as_secs_f64()*1000.;
  let (cpu,pws,ws,private)=footprint();
+ stop.store(1,Relaxed);let peak=sample.join().unwrap().max(pws);
  let pid=std::env::var("RUNKEY").unwrap();
- println!("perf {pid} {name} {phase} {n} load={load_ms:.2} elapsed={elapsed:.2} wall={ms:.2} cpu={:.2} cpu_total={:.2} privateWS={pws} ws={ws} commit={private} used={} {}",(cpu-start.0)as f64/10000.,(cpu-cpu0.0)as f64/10000.,budget.in_use(),hyper_rust_lsp::Meter::report());
+ println!("perf {pid} {name} {phase} {n} load={load_ms:.2} elapsed={elapsed:.2} wall={ms:.2} cpu={:.2} cpu_total={:.2} privateWS={pws} sampled_peak={peak} ws={ws} commit={private} used={} {}",(cpu-start.0)as f64/10000.,(cpu-cpu0.0)as f64/10000.,budget.in_use(),hyper_rust_lsp::Meter::report());
  assert!(hit);
  let a=stats();
  println!("sample {name} {mode} {phase} {n} {ms:.2} {} {} {} {} {} {status:?} {hit} {reason:?}",rust.parses()-parses,a.hits-b.hits,a.writes-b.writes,files.1.load(Relaxed),budget.peak());

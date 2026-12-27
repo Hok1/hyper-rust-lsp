@@ -24,11 +24,6 @@ jobs:
             /desktop/src-tauri/**/Cargo.toml
       - uses: actions/checkout@v4
         with:
-          ref: ba74737e606495778d9d7a235e5e6689b2df6d65
-          path: old
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
           ref: 5ea198db80eb25df0485cef59a330bc63dff43a7
           path: new
           persist-credentials: false
@@ -44,15 +39,21 @@ jobs:
       - shell: pwsh
         run: |
           $env:CARGO_TARGET_DIR = Join-Path $PWD 'timed'
-          foreach ($rev in 'old','new') {
+          foreach ($rev in 'new') {
             Push-Location $rev
             python ../profile_owner.py
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
             cargo +stable fetch --locked
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
-            foreach ($mode in 'debug','release') {
+            foreach ($mode in 'debug','focused','focused-syn','release') {
               $flags = @()
               if ($mode -eq 'release') { $flags = @('--release') }
+              if ($mode -like 'focused*') {
+                $flags = @('--config','profile.dev.package.hyper-rust-lsp.opt-level=2')
+                if ($mode -eq 'focused-syn') {
+                  $flags += @('--config','profile.dev.package.syn.opt-level=2','--config','profile.dev.package.proc-macro2.opt-level=2')
+                }
+              }
               $env:RUNKEY = "$rev-$mode"
               foreach ($name in 'session_id','project') {
                 $env:SITE = $name
