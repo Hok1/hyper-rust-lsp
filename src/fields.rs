@@ -8,6 +8,8 @@ pub(super) struct Fields {
     pub uses: Vec<(usize, usize)>,
     pub allowed: Vec<usize>,
     pub crate_fields: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conditional_crate_fields: Vec<usize>,
     pub children: Vec<String>,
     pub external: Vec<ChildUse>,
 }
@@ -133,7 +135,7 @@ fn known_record(
 }
 
 impl Fields {
-    pub fn collect(file: &syn::File) -> Self {
+    pub fn collect(file: &syn::File, active: crate::config::Active<'_>) -> Self {
         let mut out = Self::default();
         if file.attrs.iter().any(|a| !a.path().is_ident("doc") || !matches!(&a.meta,syn::Meta::NameValue(n) if matches!(&n.value,syn::Expr::Lit(l) if matches!(l.lit,syn::Lit::Str(_))))) {
             return out;
@@ -164,7 +166,7 @@ impl Fields {
                 }
                 for field in &s.fields {
                     if let Some(id) = &field.ident
-                        && field.attrs.is_empty()
+                        && active.visible_field(&field.attrs)
                     {
                         let offset = id.span().byte_range().start;
                         out.allowed.push(offset);
@@ -172,6 +174,9 @@ impl Fields {
                             || (record && crate_visible(&field.vis))
                         {
                             out.crate_fields.push(offset);
+                            if !field.attrs.is_empty() {
+                                out.conditional_crate_fields.push(offset);
+                            }
                         }
                     }
                 }
@@ -347,7 +352,12 @@ pub(super) struct Dot {
 }
 
 impl Dot {
-    pub fn recover(text: &str, error: usize, features: &crate::Features) -> Option<Self> {
+    pub fn recover(
+        text: &str,
+        error: usize,
+        features: &crate::Features,
+        active: crate::config::Active<'_>,
+    ) -> Option<Self> {
         // At most one speculative parse. Prefer the token just before the
         // syntax error, falling back to a unique unfinished dot at EOF.
         let mut candidates = text.match_indices('.').filter_map(|(i, _)| {
@@ -377,7 +387,7 @@ impl Dot {
             counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let ast = syn::parse_file(&repaired).ok()?;
-        let fields = Fields::collect(&ast);
+        let fields = Fields::collect(&ast, active);
         if let Some(usage) = fields.external.into_iter().find(|u| u.at == caret) {
             return Some(Self {
                 caret,

@@ -244,7 +244,12 @@ pub(in crate::core) fn extract(
             model.gap = true;
             check(c)?;
             if let Some((error, _, _)) = syntax
-                && let Some(dot) = crate::fields::Dot::recover(text, error, features)
+                && let Some(dot) = crate::fields::Dot::recover(
+                    text,
+                    error,
+                    features,
+                    features.active("@", crate::core::shared::library_projection(file, features)),
+                )
             {
                 leaf = Some(Index {
                     filename: file.into(),

@@ -1144,6 +1144,10 @@ fn unrelated_pending_cfg_cannot_hide_an_explicit_sibling_field() {
             ("#[cfg(other)]mod caller;mod record;", model),
             ("mod caller;#[cfg(other)]mod record;", model),
             ("mod caller;mod record;mod missing;", model),
+            (
+                root,
+                "pub(crate) struct Record{#[cfg(windows)]pub value:u8}",
+            ),
             (root, "pub(crate) struct Record{value:u8}"),
             (root, "pub(crate) struct Record{#[cfg(other)]pub value:u8}"),
             (root, "#[cfg(other)]pub(crate) struct Record{pub value:u8}"),
@@ -1156,6 +1160,39 @@ fn unrelated_pending_cfg_cannot_hide_an_explicit_sibling_field() {
                 .unwrap();
             let (r, page) = definition(&p, &h, caller, 1, col);
             assert!(page.direct(&r).is_none(), "{base} {target}");
+        }
+        use hyper_lsp_core::editor::{Action, Editor, Entry};
+        rt.apply(&[
+            saved(LIB, "mod caller;mod record;"),
+            saved(
+                record,
+                "pub(crate) struct Record{#[cfg(windows)]pub value:u8,#[cfg(windows)]private:u8}",
+            ),
+            saved(caller, &source.replace("x.value", "x.")),
+        ])
+        .unwrap();
+        let editor = Editor::new(&h, "a", &|| 1, Some(&p));
+        let result = editor.run(
+            editor.query(
+                "dot",
+                Some(Document {
+                    uri: caller.into(),
+                    version: 1,
+                }),
+                Action::Completion {
+                    position: Position {
+                        line: 1,
+                        character: col - 2,
+                    },
+                    trigger: Some('.'),
+                },
+                10,
+            ),
+            &Cancellation::default(),
+        );
+        assert_eq!(result.items.len(), usize::from(trusted));
+        if trusted {
+            assert!(matches!(&result.items[0],Entry::Completion{label,..} if label=="value"));
         }
     }
 }
@@ -1211,6 +1248,45 @@ fn cfg_field_definition_and_references_require_an_active_declaration() {
                 Some(true) => assert_eq!(page.direct(&r).unwrap().name, "value"),
                 Some(false) => assert!(page.items.is_empty()),
             }
+            use hyper_lsp_core::editor::{Action, Editor, Entry};
+            let editor = Editor::new(&h, "a", &|| 1, Some(&p));
+            let position = Position {
+                line: 1,
+                character: col,
+            };
+            let hover = editor.run(
+                editor.query("hover", Some(doc(1)), Action::Hover(position), 10),
+                &Cancellation::default(),
+            );
+            assert_eq!(
+                matches!(hover.items.as_slice(), [Entry::Hover { .. }]),
+                expected == Some(true),
+                "{code} {:?}",
+                hover.reason
+            );
+            let completion = || {
+                let page = editor.run(
+                    editor.query(
+                        "dot",
+                        Some(doc(1)),
+                        Action::Completion {
+                            position,
+                            trigger: Some('.'),
+                        },
+                        10,
+                    ),
+                    &Cancellation::default(),
+                );
+                assert_eq!(
+                    page.items
+                        .iter()
+                        .any(|item| matches!(item, Entry::Completion {label,..} if label=="value")),
+                    expected == Some(true),
+                    "{code} {:?}",
+                    page.reason
+                );
+            };
+            completion();
             r.operation = Operation::References;
             r.include_declaration = Some(false);
             let refs = collect(&p, &h, &r, &Cancellation::default());
@@ -1219,6 +1295,9 @@ fn cfg_field_definition_and_references_require_an_active_declaration() {
                 assert_eq!(refs.status, Status::Partial);
                 assert!(!refs.complete);
             }
+            rt.apply(&[saved(LIB, &code.replace("x.value", "x."))])
+                .unwrap();
+            completion();
         }
     }
 }

@@ -36,6 +36,29 @@ pub(crate) struct Active<'a> {
     pub target: Option<&'a TrustedLibraryTarget>,
 }
 
+impl Features {
+    pub(crate) fn active(&self, module: &str, configured_target: bool) -> Active<'_> {
+        let target = self.target.as_deref().filter(|_| configured_target);
+        let features = target.and_then(|t| t.features.as_ref()).or_else(|| {
+            self.by_crate
+                .get(module.split("::").next().unwrap().trim_end_matches("#bin"))
+        });
+        Active { features, target }
+    }
+}
+
+impl Active<'_> {
+    // Evaluate only the field itself. Keep the original owner and binding
+    // attributes visible to the conservative receiver proof.
+    pub(crate) fn visible_field(self, attrs: &[syn::Attribute]) -> bool {
+        attrs.iter().all(|a| {
+            a.path().is_ident("cfg")
+                && a.parse_args::<Meta>()
+                    .is_ok_and(|m| eval(&m, self) == Some(true))
+        })
+    }
+}
+
 fn eval(meta: &Meta, active: Active<'_>) -> Option<bool> {
     match meta {
         Meta::Path(path) if path.is_ident("windows") => Some(active.target?.windows),
