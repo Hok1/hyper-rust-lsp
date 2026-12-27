@@ -413,45 +413,51 @@ impl Index {
             .collect();
         idx.by_path
             .sort_by(|(a, i), (b, j)| a.defs[*i].path.cmp(&b.defs[*j].path));
-        if idx.relations().globs.is_empty() {
+        let Some(rel) = idx.relations.as_deref_mut().filter(|r| !r.globs.is_empty()) else {
             return Ok(idx);
-        }
-        let names: BTreeSet<_> = idx
-            .definitions()
-            .map(|d| d.path.clone())
-            .chain(idx.relations().aliases.keys().cloned())
+        };
+        // Snapshot only alias keys: expanding a glob mutates that map. Borrow
+        // declaration paths from by_path and merge the two sorted runs so every
+        // glob sees the same unique names, independent of expansion order.
+        let aliases: Vec<_> = rel.aliases.keys().cloned().collect();
+        let mut names: Vec<&str> = idx
+            .by_path
+            .iter()
+            .map(|(part, id)| part.defs[*id].path.as_str())
+            .chain(aliases.iter().map(String::as_str))
             .collect();
-        let globs = std::mem::take(&mut idx.relations_mut().globs);
+        names.sort();
+        names.dedup();
+        let globs = std::mem::take(&mut rel.globs);
         // Mark competing scopes before expanding any wildcard, independent of use order.
         for (module, prefix, _, _) in &globs {
-            if !names
-                .range(prefix.clone()..)
-                .next()
-                .is_some_and(|s| s.starts_with(prefix))
-            {
-                idx.relations_mut().unresolved_globs.insert(module.clone());
+            let start = names.partition_point(|&s| s < prefix.as_str());
+            if !names.get(start).is_some_and(|s| s.starts_with(prefix)) {
+                rel.unresolved_globs.insert(module.clone());
             }
         }
         for (module, prefix, public, conditional) in globs {
-            let uncertain = conditional || idx.relations().unresolved_globs.contains(&module);
-            for target in names
-                .range(prefix.clone()..)
-                .take_while(|s| s.starts_with(&prefix))
-            {
-                let name = &target[prefix.len()..];
+            let uncertain = conditional || rel.unresolved_globs.contains(&module);
+            let start = names.partition_point(|&s| s < prefix.as_str());
+            for &target in &names[start..] {
+                let Some(name) = target.strip_prefix(&prefix) else {
+                    break;
+                };
+                if name.contains("::") {
+                    continue;
+                }
                 let alias = format!("{module}::{name}");
-                if !name.contains("::") && !names.contains(&alias) {
+                if names.binary_search(&alias.as_str()).is_err() {
                     if uncertain {
-                        idx.relations_mut().uncertain_imports.insert(alias.clone());
+                        rel.uncertain_imports.insert(alias.clone());
                     }
                     if !public {
-                        idx.relations_mut().private.insert(alias.as_str().into());
+                        rel.private.insert(alias.as_str().into());
                     }
-                    idx.relations_mut()
-                        .aliases
+                    rel.aliases
                         .entry(alias)
                         .or_default()
-                        .push(target.clone());
+                        .push(target.to_owned());
                 }
             }
         }

@@ -847,3 +847,15 @@ fn malformed_and_shadowed_json_never_publish_partial_call_paths() {
         assert_eq!(page["status"], "partial");
     }
 }
+
+#[test]
+fn glob_keeps_explicit_binding_and_skips_nested_children() {
+    let mut input = files();
+    input[5].1 = "mod helper { pub fn go(){} pub mod inner { pub fn deep(){} } }\nuse helper::*;\nfn go(){}\nfn main(){go(); deep();}";
+    let p = create_provider("file:///pair", "W", input).unwrap();
+    let local = p.query(&query("definition", 3, 10));
+    assert_eq!(local["items"].as_array().unwrap().len(), 1);
+    assert_eq!(local["items"][0]["range"]["start"]["line"], 2);
+    let nested = p.query(&query("definition", 3, 16));
+    assert!(nested["items"].as_array().unwrap().is_empty());
+}
