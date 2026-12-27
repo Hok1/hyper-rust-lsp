@@ -341,6 +341,19 @@ fn cross_module_generic_call_displays_only_explicit_type_arguments() {
             Some("[T = Vec<u8>, E = Result<u16, String>]"),
             Status::Ok,
         ),
+        (
+            " /* nested /* ::<_> */ */ ::<u8, u16>",
+            Some("[T = u8, E = u16]"),
+            Status::Ok,
+        ),
+        (
+            " // comment 😀\r\n::<u8, u16>",
+            Some("[T = u8, E = u16]"),
+            Status::Ok,
+        ),
+        (" /* note */ ::<_, u16>", None, Status::Partial),
+        (" /* note */ ::<make!(), u16>", None, Status::Partial),
+        (" /* ::<_, _> */ ", None, Status::Ok),
         ("::<Vec<u8>, _>", None, Status::Partial),
         ("::<Vec<_>, u16>", None, Status::Partial),
         ("::<generated!(), u16>", None, Status::Partial),
@@ -348,7 +361,8 @@ fn cross_module_generic_call_displays_only_explicit_type_arguments() {
         ("", None, Status::Ok),
     ] {
         let call = format!("fn f(){{/*😀*/api::choose{args}(first(), second());}}");
-        let (rt, rust) = setup(&format!("mod api;\n{call}"));
+        let code = format!("mod api;\r\n{call}");
+        let (rt, rust) = setup(&code);
         rt.apply(&[saved(
             API,
             "pub fn choose<T: Clone, E>(value: T, other: E) -> Result<T,E> { Ok(value) }",
@@ -356,8 +370,7 @@ fn cross_module_generic_call_displays_only_explicit_type_arguments() {
         .unwrap();
         let (p, h) = rust.connect("a", 65536).unwrap();
         let e = Editor::new(&h, "a", &|| 1, Some(&p));
-        let at =
-            |needle: &str| pos(call[..call.find(needle).unwrap()].encode_utf16().count() as u32);
+        let at = |needle: &str| position(&code, code.find(needle).unwrap()).unwrap();
         for action in [
             Action::Hover(at("choose")),
             Action::SignatureHelp(at("second")),

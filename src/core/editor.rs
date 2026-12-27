@@ -163,7 +163,9 @@ impl EditorProvider for RustProvider {
             .map_err(super::hosted::facts::status)?;
         let declaration = word(&snap.text, pos)?;
         let name_end = byte_offset(&snap.text, declaration.end).map_err(|_| Status::Error)?;
-        let explicit = if snap.text[name_end..].trim_start().starts_with("::") {
+        let suffix = snap.text[name_end..].trim_start();
+        let comment = suffix.starts_with("/*") || suffix.starts_with("//");
+        let explicit = if comment || suffix.starts_with("::") {
             let name = byte_offset(&snap.text, declaration.start).map_err(|_| Status::Error)?;
             let open = if let Some((_, _, open)) = parameter {
                 Some(open)
@@ -196,7 +198,13 @@ impl EditorProvider for RustProvider {
                 if c.cancelled() {
                     return Err(Status::Cancelled);
                 }
-                note = explicit_bindings(&signature, arguments);
+                // The recorded opening parenthesis bounds this call. Let syn
+                // distinguish comment-only trivia from actual type arguments.
+                note = if comment && syn::parse_str::<syn::parse::Nothing>(arguments).is_ok() {
+                    Some(String::new())
+                } else {
+                    explicit_bindings(&signature, arguments)
+                };
                 Ok(())
             })?;
             if let Some(note) = note {
