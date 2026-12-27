@@ -21,13 +21,13 @@ pub struct SharedRust {
 }
 pub(crate) struct Connection {
     host: Arc<dyn HostServices>,
-    durable: bool,
+    pub(super) durable: bool,
     working_bytes: usize,
     session: Arc<Session>,
     pub(super) owns_session: bool,
     pub(super) counter: Arc<AtomicUsize>,
     root: String,
-    spec: Analysis,
+    pub(super) spec: Analysis,
 }
 // syn owns an opaque AST and token stream. Charge the larger of the
 // host scratch floor and an estimate for source spans plus lexical units.
@@ -279,7 +279,7 @@ impl Connection {
         &self,
         context: &Index,
         files: &Files,
-        (file, text): (&str, &Arc<str>),
+        (file, input): (&str, &crate::LeafSource),
         module: &str,
         base: &str,
         (id, c): (&str, &Cancellation),
@@ -287,6 +287,7 @@ impl Connection {
         if c.cancelled() {
             return Err(Error::Cancelled);
         }
+        let text = &input.text;
         let uri = if file
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"/_.-".contains(&b))
@@ -317,7 +318,11 @@ impl Connection {
         if context.configured_target != library_projection(file, &context.features) {
             return Ok(None);
         }
-        let Some(mut part) = self.read::<Option<Index>>(id, &uri, c, |nav, _| nav)? else {
+        let projection: Option<Index> = match &input.analyzed {
+            Some(bound) => Self::decode(bound.facts.as_slice(), |nav, _| nav)?,
+            None => self.read(id, &uri, c, |nav, _| nav)?,
+        };
+        let Some(mut part) = projection else {
             // A null navigation projection is a recorded syntax failure.
             return Ok(Some(Arc::new(Index {
                 incomplete: true,

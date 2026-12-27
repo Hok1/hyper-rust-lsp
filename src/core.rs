@@ -120,6 +120,7 @@ impl RustProvider {
         let mut left = b.capacity;
         let mut document_seen = r.document.is_none();
         let manifest = h.has_manifest();
+        let mut requested = None;
         let mut deferred = std::collections::BTreeMap::new();
         let placeholder: Arc<str> = Arc::from("");
         let mut accept = |uri: &str| -> Result<()> {
@@ -141,10 +142,15 @@ impl RustProvider {
             if manifest
                 && self.shared.is_some()
                 && uri.ends_with(".rs")
-                && !r.document.as_ref().is_some_and(|d| d.uri == uri)
+                && (self.shared.as_ref().is_some_and(|s| s.durable)
+                    || !r.document.as_ref().is_some_and(|d| d.uri == uri))
             {
                 left = left.checked_sub(path.len()).ok_or(Error::BudgetExceeded)?;
                 let name = path.into_owned();
+                if let Some(d) = r.document.as_ref().filter(|d| d.uri == uri) {
+                    requested = Some((name.clone(), d));
+                    document_seen = true;
+                }
                 if files.insert(name.clone(), placeholder.clone()).is_some() {
                     return Err(Error::Invalid);
                 }
@@ -183,11 +189,35 @@ impl RustProvider {
         }
         if let Some(connection) = &self.shared {
             let remaining = Mutex::new(left);
-            let read = |file: &str| {
+            let features = &b.engine.features;
+            let read = |file: &str, configured: bool| {
                 let Some(uri) = deferred.get(file) else {
-                    return Ok(files[file].clone());
+                    return Ok(crate::LeafSource {
+                        text: files[file].clone(),
+                        analyzed: None,
+                    });
                 };
-                let snap = h.read(&r.session_id, uri)?;
+                // Only request a projection the live Cargo context can consume.
+                let analyzed = if connection.durable
+                    && configured == shared::library_projection(file, features)
+                {
+                    Some(h.read_with_facts(&r.session_id, &connection.spec, uri, c)?)
+                } else {
+                    None
+                };
+                let plain;
+                let snap = if let Some(pair) = &analyzed {
+                    &pair.snapshot
+                } else {
+                    plain = h.read(&r.session_id, uri)?;
+                    &plain
+                };
+                if requested
+                    .as_ref()
+                    .is_some_and(|(name, d)| name == file && d.version != snap.version)
+                {
+                    return Err(Error::Stale);
+                }
                 if snap.revision != r.revision {
                     return Err(Error::Stale);
                 }
@@ -195,7 +225,10 @@ impl RustProvider {
                 *bytes = bytes
                     .checked_sub(snap.text.len())
                     .ok_or(Error::BudgetExceeded)?;
-                Ok(snap.text)
+                Ok(crate::LeafSource {
+                    text: snap.text.clone(),
+                    analyzed,
+                })
             };
             let index = connection.index(
                 &r.session_id,
@@ -205,6 +238,20 @@ impl RustProvider {
                 &read,
                 completion,
             )?;
+            // The requested file may be authorized but outside the crate.
+            // Validate it without extracting facts for an unreachable source.
+            if let Some((name, d)) = &requested
+                && !index.parts.contains_key(name)
+            {
+                let snap = h.read(&r.session_id, &d.uri)?;
+                if snap.version != d.version || snap.revision != r.revision {
+                    return Err(Error::Stale);
+                }
+                if snap.text.len() > *remaining.lock().map_err(|_| Error::Unavailable)? {
+                    return Err(Error::BudgetExceeded);
+                }
+                files.insert(name.clone(), snap.text);
+            }
             if manifest {
                 for (path, part) in &index.parts {
                     if let Some(text) = &part.source {
