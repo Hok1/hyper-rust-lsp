@@ -189,6 +189,23 @@ impl Connection {
         self.read::<Option<hosted::facts::Spacing>>(id, uri, c, |_, hosted| hosted)?
             .ok_or(Error::BudgetExceeded)
     }
+    pub(super) fn analyzed_diagnostics(
+        &self,
+        id: &str,
+        uri: &str,
+        c: &Cancellation,
+    ) -> Result<(
+        hyper_lsp_core::shared::AnalyzedSnapshot,
+        hosted::facts::Diagnostics,
+    )> {
+        let input = self.host.read_with_facts(id, &self.spec, uri, c)?;
+        let diagnostics = Self::decode::<Option<hosted::facts::Diagnostics>>(
+            input.facts.as_slice(),
+            |_, hosted| hosted,
+        )?
+        .ok_or(Error::BudgetExceeded)?;
+        Ok((input, diagnostics))
+    }
     pub(super) fn diagnostics(
         &self,
         id: &str,
@@ -216,7 +233,12 @@ impl Connection {
             self.session
                 .facts(&self.session.view(&self.spec, uri)?, c)?
         };
-        let bytes = facts.as_slice();
+        Self::decode(facts.as_slice(), projection)
+    }
+    fn decode<T: serde::de::DeserializeOwned>(
+        bytes: &[u8],
+        projection: impl for<'a> FnOnce(&'a [u8], &'a [u8]) -> &'a [u8],
+    ) -> Result<T> {
         let (header, payload) = bytes.split_at_checked(4).ok_or(Error::Invalid)?;
         let boundary = u32::from_le_bytes(header.try_into().map_err(|_| Error::Invalid)?) as usize;
         let (nav, hosted) = payload

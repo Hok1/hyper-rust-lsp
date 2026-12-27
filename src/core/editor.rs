@@ -817,11 +817,25 @@ impl RustProvider {
                 return Ok(());
             }
             seen += 1;
-            let snap = h.read(&q.session_id, uri)?;
-            if snap.revision != q.revision || version.is_some_and(|v| v != snap.version) {
+            // Borrow through range conversion so the transient source stays
+            // charged. Never retry a failed manifest read via resident slots.
+            let input;
+            let resident;
+            let (snap, facts) = if matches!(scope, Scope::Project) {
+                input = shared.analyzed_diagnostics(&q.session_id, uri, c)?;
+                (&input.0.snapshot, input.1)
+            } else {
+                // Affected documents carry an expected version. Check it
+                // before starting extraction, including on older hosts.
+                resident = h.read(&q.session_id, uri)?;
+                if resident.revision != q.revision || version != Some(resident.version) {
+                    return Err(Error::Stale);
+                }
+                (&resident, shared.diagnostics(&q.session_id, uri, c)?)
+            };
+            if snap.revision != q.revision {
                 return Err(Error::Stale);
             }
-            let facts = shared.diagnostics(&q.session_id, uri, c)?;
             let doc = Document {
                 uri: uri.into(),
                 version: snap.version,
