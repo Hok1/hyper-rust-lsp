@@ -145,3 +145,27 @@ fn sample_occurrences() {
         }
     }
 }
+
+#[test]
+fn declaration_merges_between_uses_on_separate_pages() {
+    let p = create_provider(
+        "file:///large",
+        "W",
+        vec![
+            ("Cargo.toml", "[package]\nname='large'"),
+            (
+                "src/lib.rs",
+                "fn before(){hit();}\nfn hit(){}\nfn after(){hit();}",
+            ),
+        ],
+    )
+    .unwrap();
+    let mut q = json!({"contract":"H1","workspaceId":"W","sessionId":"a","requestId":"q","revision":1,"operation":"references","document":{"uri":URI,"version":1},"position":{"line":1,"character":3},"includeDeclaration":true,"limit":1});
+    for line in 0..3 {
+        let page = p.query(&q);
+        assert_eq!(page["status"], "ok");
+        assert_eq!(page["items"][0]["range"]["start"]["line"], line);
+        q["cursor"] = page["nextCursor"].clone();
+    }
+    assert!(q["cursor"].is_null());
+}
