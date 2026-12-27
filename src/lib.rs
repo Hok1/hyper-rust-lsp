@@ -1226,6 +1226,22 @@ impl Index {
         }
         paths
     }
+    fn hidden_from_sibling(&self, caller: &Index, d: &Symbol) -> bool {
+        let Some((root, _)) = self.module.rsplit_once("::") else {
+            return false;
+        };
+        !root.contains("::")
+            && self.module != caller.module
+            && caller
+                .module
+                .rsplit_once("::")
+                .is_some_and(|(parent, _)| parent == root)
+            && d.path
+                .rsplit_once("::")
+                .is_some_and(|(owner, _)| owner == self.module)
+            && self.fields.sibling_exports.binary_search(&d.start).is_err()
+    }
+
     // Both source files must be the unique, unconditional direct children
     // of the same Cargo root. The original module list precedes cfg pruning.
     fn unique_siblings(&self, caller: &Index, target: &Index) -> bool {
@@ -1542,14 +1558,12 @@ impl Index {
                     .iter()
                     .any(|range| range.contains(&i))
                     || part.refs.at(i).any(|(s, path)| {
-                        // Visibility and attribute checks also apply when the
-                        // workspace has no pending module to trigger the local proof.
+                        // Reject an inaccessible sibling even if the root has
+                        // attributes that prevent a positive reachability proof.
                         let inaccessible = matches!(defs, [d]
-                            if d.kind == Kind::Function && d.path == path && d.file.as_ref() != file
+                            if d.kind == Kind::Function && d.path == path
                             && self.parts.get(d.file.as_ref()).is_some_and(|target|
-                                path.rsplit_once("::").is_some_and(|(module,_)| module==target.module)
-                                && self.unique_siblings(part,target)
-                                && target.fields.sibling_exports.binary_search(&d.start).is_err()));
+                                target.hidden_from_sibling(part, d)));
                         inaccessible
                             || self.resolve_checked(path.to_owned()).1
                             || s.kind == Kind::Candidate

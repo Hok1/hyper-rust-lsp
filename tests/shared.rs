@@ -1539,6 +1539,13 @@ fn explicit_sibling_call_requires_a_closed_public_binding() {
         ),
         (plain, code, "fn save(a:u8,b:u8){}", true, false),
         (
+            "#![allow(dead_code)] mod caller; mod journal;",
+            code,
+            "fn save(a:u8,b:u8){}",
+            false,
+            false,
+        ),
+        (
             plain,
             code,
             "#[replace] pub fn save(a:u8,b:u8){}",
