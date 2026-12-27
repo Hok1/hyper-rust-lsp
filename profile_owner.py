@@ -1,0 +1,41 @@
+from pathlib import Path
+def sub(p,k,v):
+    p=Path('src/'+p+'.rs')
+    s=p.read_text(encoding='utf8')
+    assert s.count(k)==1,(p,k,s.count(k))
+    p.write_text(s.replace(k,v),encoding='utf8')
+def scope(p,k,i):
+    f=Path('src/'+p+'.rs').read_text(encoding='utf8')
+    j=f.index(k)
+    text=f[j:f.index('{',j)+1]
+    sub(p,text,text+f'\nlet _clock{i}=crate::Meter::start({i});')
+for path,key in [('lib','text'),('core/hosted/facts','text'),('fields','&repaired'),('core/hosted/facts','&fixed')]:
+    k=f'syn::parse_file({key})'
+    sub(path,k,'{let _c=crate::Meter::start(0);'+k+'}')
+scope('lib','fn analyze(',1)
+scope('lib','fn prepare(',2)
+scope('core/hosted/facts','fn extract(',3)
+scope('core/hosted','fn visit(',4)
+scope('core/shared','fn leaf(',5)
+scope('core/shared','fn decode<',6)
+scope('core/hosted/links','fn edges(',7)
+scope('lib','fn parse_workspace(',8)
+for p,k,i in [('lib','idx.incomplete |= idx.parts.is_empty();',9),('core/hosted/facts','let mut count = Measure',10),('core/hosted/facts','out.reserve_output(count.len)',11)]:
+    sub(p,k,('drop(_clock10);' if i==11 else '')+f'let _clock{i}=crate::Meter::start({i});'+k)
+k='h.read_with_facts(&r.session_id, &connection.spec, uri, c)?'
+sub('core',k,'{let _c=crate::Meter::start(12);'+k+'}')
+scope('core','fn with_snapshot<',13)
+scope('core/hosted/links','pub fn record(',14)
+scope('core/shared','fn parser_workspace(',15)
+with open('src/lib.rs','a',encoding='utf8') as f:
+    f.write("""
+static PROFILE:[std::sync::atomic::AtomicU64;34]=[const{std::sync::atomic::AtomicU64::new(0)};34];
+pub struct Meter(usize,std::time::Instant);
+impl Meter{
+pub fn start(i:usize)->Self{Self(i,std::time::Instant::now())}
+pub fn report()->String{(0..17).map(|i|format!("{}:{:.2}/{}",i,PROFILE[i].swap(0,std::sync::atomic::Ordering::Relaxed) as f64/1e6,PROFILE[i+17].swap(0,std::sync::atomic::Ordering::Relaxed))).collect::<Vec<_>>().join(" ")}
+}
+impl Drop for Meter{fn drop(&mut self){PROFILE[self.0].fetch_add(self.1.elapsed().as_nanos() as u64,std::sync::atomic::Ordering::Relaxed);PROFILE[self.0+17].fetch_add(1,std::sync::atomic::Ordering::Relaxed);}}
+""")
+with open('tests/manifest.rs','a',encoding='utf8') as f:
+    f.write(Path('../measure.rs').read_text(encoding='utf8'))
