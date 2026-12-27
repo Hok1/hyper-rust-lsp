@@ -1095,3 +1095,61 @@ fn dense_file_uses_actual_encoded_capacity_and_never_publishes_a_prefix() {
         }
     }
 }
+
+#[test]
+fn unrelated_pending_cfg_cannot_hide_an_explicit_sibling_field() {
+    use hyper_rust_lsp::core::TrustedLibraryTarget;
+    let (rt, _, _) = setup();
+    let rust = SharedRust::install_with_targets(
+        &rt,
+        ROOT,
+        "demo",
+        2_000_000,
+        &[TrustedLibraryTarget {
+            source: "fixture".into(),
+            package: "demo".into(),
+            library: "demo".into(),
+            triple: "x86_64-pc-windows-msvc".into(),
+            target_os: "windows".into(),
+            windows: true,
+            test: true,
+            features: None,
+        }],
+    )
+    .unwrap();
+    let caller = "file:///demo/src/caller.rs";
+    let record = "file:///demo/src/record.rs";
+    let source = "//! Module\nfn read(x:&crate::record::Record){send(&x.value);}";
+    let model = "pub(crate) struct Record{pub value:u8}";
+    let root = "mod caller;mod record;#[cfg(unknown)]mod other{}";
+    rt.apply(&[
+        saved(LIB, root),
+        saved(caller, source),
+        saved(record, model),
+    ])
+    .unwrap();
+    let (p, h) = rust.connect("a", 65536).unwrap();
+    let col = source.lines().nth(1).unwrap().find("value").unwrap() as u32;
+    let (r, page) = definition(&p, &h, caller, 1, col);
+    assert_eq!(
+        page.direct(&r).expect("unconditional named field").uri,
+        record
+    );
+    for (base, target) in [
+        ("#[cfg(other)]mod caller;mod record;", model),
+        ("mod caller;#[cfg(other)]mod record;", model),
+        ("mod caller;mod record;mod missing;", model),
+        (root, "pub(crate) struct Record{value:u8}"),
+        (root, "pub(crate) struct Record{#[cfg(other)]pub value:u8}"),
+        (root, "#[cfg(other)]pub(crate) struct Record{pub value:u8}"),
+        (
+            root,
+            "pub(crate) struct Record{pub value:u8} pub(crate) struct Record{pub value:u8}",
+        ),
+    ] {
+        rt.apply(&[saved(LIB, base), saved(record, target)])
+            .unwrap();
+        let (r, page) = definition(&p, &h, caller, 1, col);
+        assert!(page.direct(&r).is_none(), "{base} {target}");
+    }
+}
