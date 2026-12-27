@@ -1476,8 +1476,11 @@ fn local_field_proof_survives_only_unrelated_pending_modules() {
                 decl.find("value").unwrap() as u32
             );
             q.operation = Operation::References;
+            q.include_declaration = Some(false);
             let refs = collect(&p, &h, &q, &Cancellation::default());
             assert_eq!(refs.status, Status::Partial);
+            assert!(!refs.complete);
+            assert_eq!(refs.items.len(), 1);
         }
     }
 }
