@@ -432,7 +432,9 @@ fn memory_manifest_reuses_only_reauthorized_matching_facts() {
         .bind_with_files(session.clone(), files.clone(), 65536)
         .unwrap();
     let q:Request=serde_json::from_value(serde_json::json!({"contract":"H1","workspaceId":"w","requestId":"alias","sessionId":"a","revision":h.revision(),"operation":"definition","document":{"uri":MAIN,"version":1},"position":{"line":2,"character":14}})).unwrap();
-    for (read, change, parses) in [(1, 0, 3), (2, 0, 3), (3, 1, 4)] {
+    let baseline = budget.in_use();
+    // Each lookup reads the target for analysis and both delivery guards.
+    for (read, change, parses) in [(3, 0, 3), (6, 0, 3), (9, 1, 4)] {
         files.2.store(change, Relaxed);
         let page = collect(&p, &h, &q, &Cancellation::default());
         let hit = page.direct(&q).unwrap();
@@ -445,8 +447,15 @@ fn memory_manifest_reuses_only_reauthorized_matching_facts() {
     files.2.store(2, Relaxed);
     let denied = collect(&p, &h, &q, &Cancellation::default());
     assert!(denied.items.is_empty() && !denied.complete);
-    assert_eq!(files.1.load(Relaxed), 4);
+    assert_eq!(files.1.load(Relaxed), 10);
     assert_eq!(rust.parses(), 4);
+    // Evict the idle facts while keeping the provider attached.
+    drop(session.reserve((8 << 20) - baseline).unwrap());
+    assert_eq!(budget.in_use(), baseline);
+    files.2.store(0, Relaxed);
+    let page = collect(&p, &h, &q, &Cancellation::default());
+    assert_eq!(page.direct(&q).unwrap().range.start.line, 0);
+    assert_eq!(rust.parses(), 7);
     drop((p, h, session));
     assert_eq!(budget.in_use(), 0);
 }
