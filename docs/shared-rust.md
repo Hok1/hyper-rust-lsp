@@ -65,7 +65,7 @@ Windows x64，rustc/cargo 1.97.1，离线 debug。格式检查与当时的 Clipp
 
 ### 授权清单与重开
 
-使用同一 Runtime 注册 SharedRust，在会话同步后用 bind_with_files 返回的配对实例查询。绑定清单后，H1 通过 visit_files 确认可访问路径。持久运行时中，H1 对当前 Cargo 上下文可复用的源文件通过 read_with_facts 联合读取正文和导航事实。当前页按需绑定可达模块，不缓存跨页正文。交付时 Core 仍会独立验证权限与版本。宿主应在每次 read 时重新检查路径权限和快照。清单读取失败不改用驻留清单，修改或撤权后必须重新绑定。非驻留查询不写 Saved，不推进 revision。批量预热继续使用 facts_batch。无持久库的 H1 非驻留路径直接解析已授权正文，避免生成无法重用的 Hosted 投影。此模式下每页都会重新解析非驻留文件。需要跨页复用时，宿主可在已授权域内启用 SQLite。
+使用同一 Runtime 注册 SharedRust，在会话同步后用 bind_with_files 返回的配对实例查询。绑定清单后，H1 通过 visit_files 确认可访问路径。H1 对当前 Cargo 上下文可复用的源文件通过 read_with_facts 联合读取正文和导航事实。当前页按需绑定可达模块，不缓存跨页正文。交付时 Core 仍会独立验证权限与版本。宿主应在每次 read 时重新检查路径权限和快照。清单读取失败不改用驻留清单，修改或撤权后必须重新绑定。非驻留查询不写 Saved，不推进 revision。批量预热继续使用 facts_batch。Windows 内存模式下，Core 在共享预算内保留可回收的事实。每次仍读取授权正文并核对摘要。预算回收后按需重新提取，最后一个会话关闭后释放缓存。Cargo 配置不匹配时使用原始正文按实际上下文解析。
 
 运行 cargo test --locked --offline -j1 --features sqlite --test manifest 验证跨包重开、清单变化、会话草稿和缺模块。
 
