@@ -454,7 +454,10 @@ impl Index {
                     if !public {
                         rel.private.insert(alias.as_str().into());
                     }
-                    rel.aliases.entry(alias).or_default().push(target.to_owned());
+                    rel.aliases
+                        .entry(alias)
+                        .or_default()
+                        .push(target.to_owned());
                 }
             }
         }
