@@ -139,12 +139,7 @@ impl RustProvider {
             {
                 return Err(Error::Denied);
             }
-            if manifest
-                && self.shared.is_some()
-                && uri.ends_with(".rs")
-                && (self.shared.as_ref().is_some_and(|s| s.durable)
-                    || !r.document.as_ref().is_some_and(|d| d.uri == uri))
-            {
+            if manifest && self.shared.is_some() && uri.ends_with(".rs") {
                 left = left.checked_sub(path.len()).ok_or(Error::BudgetExceeded)?;
                 let name = path.into_owned();
                 if let Some(d) = r.document.as_ref().filter(|d| d.uri == uri) {
@@ -198,9 +193,7 @@ impl RustProvider {
                     });
                 };
                 // Only request a projection the live Cargo context can consume.
-                let analyzed = if connection.durable
-                    && configured == shared::library_projection(file, features)
-                {
+                let analyzed = if configured == shared::library_projection(file, features) {
                     Some(h.read_with_facts(&r.session_id, &connection.spec, uri, c)?)
                 } else {
                     None
