@@ -43,3 +43,8 @@ impl Drop for Meter{fn drop(&mut self){PROFILE[self.0].fetch_add(self.1.elapsed(
 """)
 with open('tests/manifest.rs','a',encoding='utf8') as f:
     f.write(Path('measure.rs').read_text(encoding='utf8'))
+
+sub('lib','struct LeafSource {','pub static SLIM:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);\nstruct LeafSource {\n    decl_only: bool,')
+sub('core','analyzed: None,','decl_only:false,analyzed:None,')
+sub('core','text: snap.text.clone(),','text: snap.text.clone(),decl_only:crate::SLIM.load(std::sync::atomic::Ordering::Relaxed) && r.operation==Operation::Definition && requested.as_ref().is_some_and(|(f,_)|f!=file),')
+sub('core/shared','part.tauri = context.tauri;', 'part.tauri=context.tauri;if input.decl_only{part.refs=Default::default();}')

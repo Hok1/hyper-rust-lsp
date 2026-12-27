@@ -48,7 +48,9 @@ fn public_snapshot(){
  let doc=Document{uri:uri.clone(),version};
  let q:Request=serde_json::from_value(serde_json::json!({"contract":"H1","workspaceId":"w","requestId":"def","sessionId":"a","revision":h.revision(),"operation":"definition","document":doc,"position":pos})).unwrap();
  let editor=Editor::new(&h,"a",&||1,Some(&p));
- for n in 0..if mode=="seed"{1}else if phase=="equal" || mode=="reopen"{2}else{21}{
+ for n in 0..if mode=="seed"{1}else if phase=="equal" || mode=="reopen"{2}else{41}{
+ let trial=if n%4==0 || n%4==1 {"base"}else{"slim"};
+ hyper_rust_lsp::SLIM.store(trial=="slim",Relaxed);
  let stats=||rt.cache_stats().unwrap_or_default();
  let b=stats();let parses=rust.parses();files.1.store(0,Relaxed);hyper_rust_lsp::Meter::report();
  let t=Instant::now();
@@ -71,8 +73,14 @@ fn public_snapshot(){
  };
  let ms=t.elapsed().as_secs_f64()*1000.;
  let a=stats();
- println!("warm {mode} {name} {phase} {n} {ms:.3} {} {} {} {} {} {status:?} {}",rust.parses()-parses,a.hits-b.hits,a.writes-b.writes,files.1.load(Relaxed),budget.peak(),hyper_rust_lsp::Meter::report());
+ println!("warm {mode}-{trial} {name} {phase} {n} {ms:.3} {} {} {} {} {} {status:?} {}",rust.parses()-parses,a.hits-b.hits,a.writes-b.writes,files.1.load(Relaxed),budget.peak(),hyper_rust_lsp::Meter::report());
  if n>0 || (mode=="reopen" && name=="save" && phase!="equal"){assert_eq!(rust.parses(),parses);}
+ }
+ if name=="save" && phase=="def" {
+ let mut refs=q.clone();refs.operation=Operation::References;refs.include_declaration=Some(false);
+ let r=collect(&p,&h,&refs,&c);
+ assert_eq!(r.status,Status::Partial);assert_eq!(r.items.len(),5);
+ assert_eq!(r.items.iter().map(|i|i.range.start.line+1).collect::<Vec<_>>(),[181,1306,167,170,990]);
  }
  if phase=="signature" || phase=="dot" || name=="project"{prior=Some((p,h,q));}
  }
