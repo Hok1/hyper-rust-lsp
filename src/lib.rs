@@ -1125,14 +1125,19 @@ impl Index {
         json!({"line":line,"character":text[lines[line]..i].encode_utf16().count()})
     }
 }
+struct MatchWindow {
+    skip: usize,
+    count: usize,
+    conditional_impl: bool,
+}
+
 impl Index {
     fn lookup(
         &self,
         files: &Files,
         file: &str,
         q: &Value,
-        symbol_offset: usize,
-        symbol_count: usize,
+        window: &mut MatchWindow,
     ) -> Vec<Symbol> {
         if q["operation"] == "workspaceSymbol" {
             let term = q["query"].as_str().unwrap_or("").to_lowercase();
@@ -1147,8 +1152,8 @@ impl Index {
                             .to_lowercase()
                             .contains(&term)
                 })
-                .skip(symbol_offset)
-                .take(symbol_count)
+                .skip(window.skip)
+                .take(window.count)
                 .cloned()
                 .collect();
         }
@@ -1159,8 +1164,8 @@ impl Index {
                 .map(|p| {
                     p.defs
                         .iter()
-                        .skip(symbol_offset)
-                        .take(symbol_count)
+                        .skip(window.skip)
+                        .take(window.count)
                         .cloned()
                         .collect()
                 })
@@ -1183,10 +1188,10 @@ impl Index {
                 .flat_map(|(_, path)| self.resolve(path.clone()))
                 .collect();
             if !owners.is_empty() {
-                return self.matches(file, offset, owners, q);
+                return self.matches(file, offset, owners, q, window);
             }
         }
-        self.matches(file, offset, self.paths_at(file, offset), q)
+        self.matches(file, offset, self.paths_at(file, offset), q, window)
     }
     fn paths_at(&self, file: &str, offset: usize) -> BTreeSet<String> {
         let mut paths = BTreeSet::new();
@@ -1467,6 +1472,7 @@ impl Index {
         offset: usize,
         paths: BTreeSet<String>,
         q: &Value,
+        window: &mut MatchWindow,
     ) -> Vec<Symbol> {
         if q["operation"] == "references" {
             let targets: BTreeSet<_> = self
@@ -1484,44 +1490,104 @@ impl Index {
                 .map(|p| p.rsplit("::").next().unwrap())
                 .collect();
             let mut results = Vec::new();
+            let mut skip = window.skip;
+            // Parts are ordered by filename, occurrences by start. Merge only
+            // matching declarations in this file, preferring a use on ties.
             for part in self.parts.values() {
-                for (r, path) in part.refs.iter() {
-                    if r.kind == Kind::Candidate
-                        || !(names.contains(path.rsplit("::").next().unwrap())
-                            || self.relations().aliases.contains_key(path))
-                    {
+                let mut declarations = Vec::new();
+                if q["includeDeclaration"] == true {
+                    declarations.extend(part.defs.iter().filter(|d| targets.contains(&d.path)));
+                    declarations.sort_by_key(|d| d.start);
+                }
+                let mut declarations = declarations.into_iter().peekable();
+                let mut last = None;
+                let mut uses = part
+                    .refs
+                    .iter()
+                    .filter(|(r, path)| {
+                        if r.kind == Kind::Candidate
+                            || !(names.contains(path.rsplit("::").next().unwrap())
+                                || self.relations().aliases.contains_key(*path))
+                        {
+                            return false;
+                        }
+                        if let Some((key, matched)) = last
+                            && key == *path
+                        {
+                            return matched;
+                        }
+                        let matched = !self.resolve((*path).to_owned()).is_disjoint(&targets);
+                        last = Some((*path, matched));
+                        matched
+                    })
+                    .peekable();
+                let mut previous = None;
+                loop {
+                    let (start, end, path, kind) = match (uses.peek(), declarations.peek()) {
+                        (None, None) => break,
+                        (Some((r, _)), Some(d)) if d.start < r.start as usize => {
+                            let d = declarations.next().unwrap();
+                            (d.start, d.end, d.path.as_str(), d.kind)
+                        }
+                        (Some(_), _) => {
+                            let (r, path) = uses.next().unwrap();
+                            (r.start as usize, r.end as usize, path, Kind::Reference)
+                        }
+                        (None, Some(_)) => {
+                            let d = declarations.next().unwrap();
+                            (d.start, d.end, d.path.as_str(), d.kind)
+                        }
+                    };
+                    if previous.replace(start) == Some(start) {
                         continue;
                     }
-                    if !self.resolve(path.to_owned()).is_disjoint(&targets) {
-                        results.push(Symbol {
-                            file: part.filename.clone(),
-                            path: path.into(),
-                            kind: Kind::Reference,
-                            start: r.start as usize,
-                            end: r.end as usize,
-                        });
+                    if skip != 0 {
+                        skip -= 1;
+                        continue;
+                    }
+                    results.push(Symbol {
+                        file: part.filename.clone(),
+                        path: path.into(),
+                        kind,
+                        start,
+                        end,
+                    });
+                    if results.len() == window.count {
+                        return results;
                     }
                 }
             }
-            if q["includeDeclaration"] == true {
-                results.extend(
-                    self.definitions()
-                        .filter(|s| targets.contains(&s.path))
-                        .cloned(),
-                )
-            }
-            results.sort_by(|a, b| (&a.file, a.start).cmp(&(&b.file, b.start)));
-            results.dedup_by(|a, b| a.file == b.file && a.start == b.start);
             return results;
         }
         if q["operation"] == "implementation" {
-            return self
-                .parts
-                .values()
-                .flat_map(|p| &p.relations().implementations)
-                .filter(|(key, _)| !self.resolve(key.clone()).is_disjoint(&paths))
-                .map(|(_, d)| d.clone())
-                .collect();
+            let mut results = Vec::new();
+            let mut skip = window.skip;
+            let mut last = None;
+            // A conditional implementation beyond this page still makes
+            // the whole answer partial. Keep scanning without cloning it.
+            for part in self.parts.values() {
+                let relations = part.relations();
+                for (key, d) in &relations.implementations {
+                    let matched = match last {
+                        Some((prior, hit)) if prior == key => hit,
+                        _ => {
+                            let hit = !self.resolve(key.clone()).is_disjoint(&paths);
+                            last = Some((key, hit));
+                            hit
+                        }
+                    };
+                    if !matched {
+                        continue;
+                    }
+                    window.conditional_impl |= relations.conditional_impls.contains(&d.start);
+                    if skip != 0 {
+                        skip -= 1;
+                    } else if results.len() < window.count {
+                        results.push(d.clone());
+                    }
+                }
+            }
+            return results;
         }
         if q["operation"] == "definition" {
             let mut found = Vec::new();

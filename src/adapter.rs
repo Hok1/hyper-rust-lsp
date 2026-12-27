@@ -438,11 +438,16 @@ impl Provider {
             };
             n
         };
-        let symbols = matches!(
+        let paged = matches!(
             q["operation"].as_str(),
-            Some("workspaceSymbol" | "documentSymbol")
+            Some("workspaceSymbol" | "documentSymbol" | "references" | "implementation")
         );
-        let mut defs = index.lookup(files, file, q, offset, limit + 1);
+        let mut window = MatchWindow {
+            skip: offset,
+            count: limit + 1,
+            conditional_impl: false,
+        };
+        let mut defs = index.lookup(files, file, q, &mut window);
         let mut origin = self;
         let mut sources = files;
         let mut locations = index;
@@ -492,9 +497,9 @@ impl Provider {
                     .conditional_impls
                     .contains(&d.start)
         };
-        // Symbol queries already skipped the cursor prefix while borrowing
+        // Paged queries already skipped the cursor prefix while borrowing
         // declarations. Other operations need the full set for ambiguity checks.
-        let skip = if symbols { 0 } else { offset };
+        let skip = if paged { 0 } else { offset };
         if offset > 0 && skip >= defs.len() {
             return empty(q, "stale");
         }
@@ -534,7 +539,7 @@ impl Provider {
             result["complete"] = json!(false);
             result["reason"] = json!("missing dependency or invalid source")
         }
-        if ambiguous || defs.iter().any(conditional_impl) {
+        if ambiguous || window.conditional_impl {
             result["status"] = json!("partial");
             result["complete"] = json!(false);
             result["reason"] = json!("ambiguous or conditional")
