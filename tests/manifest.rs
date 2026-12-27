@@ -459,3 +459,73 @@ fn memory_manifest_reuses_only_reauthorized_matching_facts() {
     drop((p, h, session));
     assert_eq!(budget.in_use(), 0);
 }
+
+#[cfg(windows)]
+#[test]
+fn editor_reuses_manifest_facts_and_still_checks_access() {
+    use hyper_lsp_core::editor::{Action, Editor, Entry, Scope};
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    struct Inputs(AtomicBool);
+    impl WorkspaceFiles for Inputs {
+        fn visit(&self, _: &Cancellation, f: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+            f("file:///pair/Cargo.toml")?;
+            f("file:///pair/src/lib.rs")
+        }
+        fn read(&self, uri: &str) -> Result<Arc<str>> {
+            match uri {
+                "file:///pair/Cargo.toml" => Ok("[package]\nname='pair'".into()),
+                "file:///pair/src/lib.rs" if !self.0.load(Relaxed) => {
+                    Ok("fn add(a:i32,b:i32)->i32{a+b}\nfn f(){add(1,2);}".into())
+                }
+                _ => Err(Error::Denied),
+            }
+        }
+    }
+    let rt = Runtime::new("w", ROOT, Arc::new(Budget::new(8 << 20))).unwrap();
+    let rust = SharedRust::install(&rt, ROOT, "pair", 1 << 20).unwrap();
+    let files = Arc::new(Inputs(false.into()));
+    let (p, h) = rust
+        .bind_with_files(rt.session("a").unwrap(), files.clone(), 65536)
+        .unwrap();
+    let editor = Editor::new(&h, "a", &|| 1, Some(&p));
+    let doc = Document {
+        uri: "file:///pair/src/lib.rs".into(),
+        version: 1,
+    };
+    let run = |action| {
+        editor.run(
+            editor.query("e", Some(doc.clone()), action, 10),
+            &Cancellation::default(),
+        )
+    };
+    let hover = Action::Hover(Position {
+        line: 1,
+        character: 7,
+    });
+    for _ in 0..2 {
+        let sig = run(Action::SignatureHelp(Position {
+            line: 1,
+            character: 13,
+        }));
+        assert!(matches!(
+            sig.items.as_slice(),
+            [Entry::SignatureHelp {
+                active_parameter: Some(1),
+                ..
+            }]
+        ));
+        assert!(
+            matches!(run(hover.clone()).items.as_slice(),[Entry::Hover{source,..}] if source.range.start.line==0)
+        );
+        assert_eq!(
+            run(Action::Diagnostics(Scope::File)).status,
+            Status::Partial
+        );
+        assert_eq!(rust.parses(), 1);
+        assert!(h.list().is_empty());
+    }
+    files.0.store(true, Relaxed);
+    let denied = run(hover);
+    assert!(!denied.complete && denied.items.is_empty());
+    assert_eq!(rust.parses(), 1);
+}
