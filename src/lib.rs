@@ -675,26 +675,22 @@ impl Index {
         match syn::parse_file(text) {
             Ok(ast) => self.analyze(files, file, module, base, ast),
             Err(e) => {
-                self.dot = fields::Dot::recover(text, e.span().byte_range().start, &self.features)
-                    .map(Box::new);
+                self.dot = fields::Dot::recover(
+                    text,
+                    e.span().byte_range().start,
+                    &self.features,
+                    self.features.active(module, self.configured_target),
+                )
+                .map(Box::new);
                 self.incomplete = true;
             }
         }
     }
     fn analyze(&mut self, files: &Files, file: &str, module: &str, base: &str, mut ast: syn::File) {
-        let target = self
-            .features
-            .target
-            .as_deref()
-            .filter(|_| self.configured_target);
-        let features = target.and_then(|t| t.features.as_ref()).or_else(|| {
-            self.features
-                .by_crate
-                .get(module.split("::").next().unwrap().trim_end_matches("#bin"))
-        });
-        self.fields = fields::Fields::collect(&ast);
-        if target.is_some() || features.is_some() {
-            config::select(&mut ast.items, config::Active { features, target });
+        let active = self.features.active(module, self.configured_target);
+        self.fields = fields::Fields::collect(&ast, active);
+        if active.target.is_some() || active.features.is_some() {
+            config::select(&mut ast.items, active);
         }
         syn::visit::Visit::visit_file(
             &mut References {
@@ -1249,7 +1245,13 @@ impl Index {
         let target = &self.parts[d.file.as_ref()];
         // These offsets were collected before cfg selection. Conditional
         // records, fields and child declarations cannot supply this evidence.
-        if target.fields.crate_fields.binary_search(&d.start).is_err() {
+        if target.fields.crate_fields.binary_search(&d.start).is_err()
+            || target
+                .fields
+                .conditional_crate_fields
+                .binary_search(&d.start)
+                .is_ok()
+        {
             return false;
         }
         let Some((root, source_name)) = caller.module.split_once("::") else {
