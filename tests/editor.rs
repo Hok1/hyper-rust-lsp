@@ -633,3 +633,96 @@ fn sibling_receiver_binds_at_crate_root_not_caller() {
         }
     }
 }
+
+#[test]
+fn bare_dot_completion_only_repairs_one_proven_receiver() {
+    for (body, valid) in [
+        ("fn f(x:&Model){/*😀*/ x.}", true),
+        ("fn f(){let x:Model=make();send(x.);}", true),
+        ("fn f(x:Model){let x=make();x.}", false),
+        ("fn f(x:Model){let _=|x| x.;}", false),
+        ("fn f(x:Model){show!(x.);}", false),
+        ("fn f(x:Model){/* x. */}", false),
+        ("fn f(x:Model){let _=\"x.\";}", false),
+        ("fn f(x:Model){x..end}", false),
+        ("fn f(x:Model){x.;let z=;}", false),
+    ] {
+        let code = format!("struct Model{{name:u8,native:u8,#[cfg(other)] hidden:u8}}\r\n{body}");
+        let (_rt, rust) = setup(&code);
+        let (p, h) = rust.connect("a", 65536).unwrap();
+        let e = Editor::new(&h, "a", &|| 1, Some(&p));
+        let caret = pos(body[..body.find("x.").unwrap() + 2].encode_utf16().count() as u32);
+        let mut ticket = Some(e.query(
+            "dot",
+            doc(),
+            Action::Completion {
+                position: caret,
+                trigger: Some('.'),
+            },
+            1,
+        ));
+        let mut labels = vec![];
+        while let Some(t) = ticket {
+            let page = e.run(t, &Cancellation::default());
+            assert_eq!(page.status, Status::Partial, "{body}");
+            for entry in page.items {
+                let Entry::Completion { label, replace, .. } = entry else {
+                    panic!()
+                };
+                assert_eq!(
+                    replace.range,
+                    Range {
+                        start: caret,
+                        end: caret
+                    }
+                );
+                assert_eq!(replace.expected, "");
+                assert_eq!(replace.insert, label);
+                labels.push(label);
+            }
+            ticket = page.next;
+        }
+        if valid {
+            assert_eq!(labels, ["name", "native"], "{body}");
+            assert_eq!(rust.parses(), 2);
+            let diagnostics = e.run(
+                e.query("syntax", doc(), Action::Diagnostics(Scope::File), 10),
+                &Cancellation::default(),
+            );
+            assert_eq!(diagnostics.items.len(), 1);
+            assert_eq!(rust.parses(), 2);
+        } else {
+            assert!(labels.is_empty(), "{body}");
+        }
+    }
+}
+
+#[test]
+fn bare_dot_draft_is_session_scoped_and_expires() {
+    let (rt, rust) = setup("struct Model{saved:u8}\nfn f(x:Model){x.}");
+    let (p, h) = rust.connect("a", 65536).unwrap();
+    let (other, clean) = rust.connect("b", 65536).unwrap();
+    let draft = Document {
+        uri: LIB.into(),
+        version: 2,
+    };
+    rt.apply(&[Change::Edit {
+        session: "a".into(),
+        document: draft.clone(),
+        text: "struct Model{draft:u8,extra:u8}\nfn f(x:Model){x.}".into(),
+    }])
+    .unwrap();
+    let a = Editor::new(&h, "a", &|| 1, Some(&p));
+    let b = Editor::new(&clean, "b", &|| 1, Some(&other));
+    let action = || Action::Completion {
+        position: pos(16),
+        trigger: Some('.'),
+    };
+    let c = Cancellation::default();
+    let page = a.run(a.query("draft", Some(draft), action(), 1), &c);
+    assert!(matches!(page.items.as_slice(),[Entry::Completion{label,..}] if label=="draft"));
+    let base = b.run(b.query("base", doc(), action(), 1), &c);
+    assert!(matches!(base.items.as_slice(),[Entry::Completion{label,..}] if label=="saved"));
+    rt.revoke();
+    assert!(a.run(page.next.unwrap(), &c).items.is_empty());
+}

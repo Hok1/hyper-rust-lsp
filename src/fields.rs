@@ -202,3 +202,71 @@ impl<'ast, F: FnMut(&syn::ExprField)> syn::visit::Visit<'ast> for Receiver<F> {
     fn visit_attribute(&mut self, _: &'ast syn::Attribute) {}
     fn visit_block(&mut self, _: &'ast syn::Block) {}
 }
+
+// Keep recovered names out of the H1 definition/reference tables. A
+// completion repair is evidence for one caret only, never a valid file.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct Dot {
+    pub caret: usize,
+    pub owner: String,
+    pub names: Vec<String>,
+}
+
+impl Dot {
+    pub fn recover(text: &str, error: usize, features: &crate::Features) -> Option<Self> {
+        // At most one speculative parse. Prefer the token just before the
+        // syntax error, falling back to a unique unfinished dot at EOF.
+        let mut candidates = text.match_indices('.').filter_map(|(i, _)| {
+            let rest = text[i + 1..].trim_start();
+            (!text[..i].ends_with('.') && rest.starts_with([';', ')', '}', ']', ',']))
+                .then_some(i + 1)
+        });
+        let prefix = text.get(..error)?.trim_end();
+        let caret = if prefix.ends_with('.') && !prefix.ends_with("..") {
+            prefix.len()
+        } else {
+            let first = candidates.next()?;
+            if candidates.next().is_some() {
+                return None;
+            }
+            first
+        };
+        if !text[caret..]
+            .trim_start()
+            .starts_with([';', ')', '}', ']', ','])
+        {
+            return None;
+        }
+        let mut repaired = text.to_owned();
+        repaired.insert(caret, 'z');
+        if let Some(counter) = &features.counter {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let ast = syn::parse_file(&repaired).ok()?;
+        let fields = Fields::collect(&ast);
+        let (_, owner) = fields.uses.iter().find(|(at, _)| *at == caret)?;
+        let model = ast.items.iter().find_map(|item| match item {
+            Item::Struct(s) if s.ident.span().byte_range().start == *owner => Some(s),
+            _ => None,
+        })?;
+        let mut names: Vec<_> = model
+            .fields
+            .iter()
+            .filter_map(|f| f.ident.as_ref())
+            .filter(|id| {
+                fields
+                    .allowed
+                    .binary_search(&id.span().byte_range().start)
+                    .is_ok()
+            })
+            .map(ToString::to_string)
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        Some(Self {
+            caret,
+            owner: model.ident.to_string(),
+            names,
+        })
+    }
+}

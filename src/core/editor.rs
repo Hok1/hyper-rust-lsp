@@ -17,7 +17,7 @@ impl EditorProvider for RustProvider {
             language: "rust".into(),
             major: 1,
             config: serde_json::to_string(&self.target).expect("serializable target"),
-            index_version: 15,
+            index_version: 16,
             operations: if self.shared.is_some() {
                 vec![
                     Kind::Completion,
@@ -303,6 +303,49 @@ fn complete(
     let Some(part) = index.parts.get(file) else {
         return gap("module not reachable");
     };
+    if let Some(dot) = part
+        .dot
+        .as_ref()
+        .filter(|d| d.caret == caret && caret == start && start == end)
+    {
+        let skip = q
+            .cursor
+            .as_deref()
+            .unwrap_or("0")
+            .parse::<usize>()
+            .map_err(|_| Status::Stale)?;
+        let mut out = Batch {
+            partial_reason: Some(
+                "Recovered local fields only; original Rust syntax remains incomplete".into(),
+            ),
+            ..Default::default()
+        };
+        for (i, name) in dot.names.iter().enumerate().skip(skip) {
+            if c.cancelled() {
+                return Err(Status::Cancelled);
+            }
+            if out.items.len() == q.limit {
+                out.next_cursor = Some(i.to_string());
+                break;
+            }
+            let path = format!("{}::{}::#field::{name}", part.module, dot.owner);
+            out.items.push(Entry::Completion {
+                id: format!("{file}:{path}:{caret}"),
+                label: name.clone(),
+                qualified_name: path.clone(),
+                kind: "field".into(),
+                type_name: None,
+                sort_key: path,
+                replace: Edit {
+                    range,
+                    expected: String::new(),
+                    insert: name.clone(),
+                },
+                imports: vec![],
+            });
+        }
+        return Ok(out);
+    }
     let receiver = if let Some((_, owner)) = part.fields.uses.iter().find(|(at, _)| *at == start) {
         part.defs
             .iter()
