@@ -7,7 +7,7 @@ use syn::{Expr, FnArg, Item, Pat, Stmt, Type};
 pub(super) struct Fields {
     pub uses: Vec<(usize, usize)>,
     pub allowed: Vec<usize>,
-    pub exported: Vec<usize>,
+    pub crate_fields: Vec<usize>,
     pub children: Vec<String>,
     pub external: Vec<ChildUse>,
 }
@@ -30,12 +30,115 @@ fn declared(ty: &Type) -> Option<&syn::Path> {
     p.qself.is_none().then_some(&p.path)
 }
 
+// These offsets are only consumed after resolving an explicit self:: or
+// crate:: child in the caller's own crate. Never use them for dependency paths.
+fn crate_visible(vis: &syn::Visibility) -> bool {
+    matches!(vis, syn::Visibility::Public(_))
+        || matches!(vis,syn::Visibility::Restricted(r) if r.path.is_ident("crate"))
+}
+
+fn conflicts(tree: &syn::UseTree) -> bool {
+    use syn::UseTree::*;
+    let reserved = |id: &syn::Ident| id == "serde" || id == "Serialize" || id == "Deserialize";
+    match tree {
+        Glob(_) => true,
+        Path(p) => conflicts(&p.tree),
+        Name(n) => reserved(&n.ident) || n.ident == "self",
+        Rename(r) => reserved(&r.rename),
+        Group(g) => g.items.iter().any(conflicts),
+    }
+}
+
+// Deliberately narrow. Only recognize an unconditional import of the two
+// derive helpers. Never execute a macro or interpret wire names as Rust names.
+fn serde_scope(file: &syn::File) -> bool {
+    let mut found = false;
+    for item in &file.items {
+        match item {
+            Item::Use(u) => {
+                if u.attrs.is_empty()
+                    && let syn::UseTree::Path(path) = &u.tree
+                    && path.ident == "serde"
+                    && let syn::UseTree::Group(group) = path.tree.as_ref()
+                    && group.items.len() == 2
+                    && ["Deserialize", "Serialize"].iter().all(|name| {
+                        group
+                            .items
+                            .iter()
+                            .any(|item| matches!(item,syn::UseTree::Name(n) if n.ident==*name))
+                    })
+                {
+                    if found {
+                        return false;
+                    }
+                    found = true;
+                } else if conflicts(&u.tree) {
+                    return false;
+                }
+            }
+            Item::Mod(m)
+                if m.ident == "serde" || m.attrs.iter().any(|a| a.path().is_ident("macro_use")) =>
+            {
+                return false;
+            }
+            Item::ExternCrate(_) | Item::Macro(_) => return false,
+            _ => {}
+        }
+    }
+    found
+}
+
+fn known_record(
+    attrs: &[syn::Attribute],
+    scope: &std::cell::OnceCell<bool>,
+    file: &syn::File,
+) -> bool {
+    use syn::{Meta, Path, Token, punctuated::Punctuated};
+    let mut helper = false;
+    let mut rename = false;
+    for attr in attrs {
+        if attr.path().is_ident("doc") {
+            continue;
+        }
+        if attr.path().is_ident("derive") {
+            let Ok(paths) = attr.parse_args_with(Punctuated::<Path, Token![,]>::parse_terminated)
+            else {
+                return false;
+            };
+            for path in paths {
+                if path.is_ident("Serialize") || path.is_ident("Deserialize") {
+                    helper = true;
+                } else if !["Clone", "Debug", "Default", "PartialEq", "Eq", "Copy"]
+                    .iter()
+                    .any(|name| path.is_ident(*name))
+                {
+                    return false;
+                }
+            }
+        } else if attr.path().is_ident("serde") && helper && !rename {
+            let Ok(Meta::NameValue(pair)) = attr.parse_args::<Meta>() else {
+                return false;
+            };
+            if !pair.path.is_ident("rename_all")
+                || !matches!(pair.value,syn::Expr::Lit(v) if matches!(&v.lit,syn::Lit::Str(s) if s.value()=="camelCase"))
+            {
+                return false;
+            }
+            rename = true;
+        } else {
+            return false;
+        }
+    }
+    !helper || *scope.get_or_init(|| serde_scope(file))
+}
+
 impl Fields {
     pub fn collect(file: &syn::File) -> Self {
         let mut out = Self::default();
         if !file.attrs.is_empty() {
             return out;
         }
+        let scope = std::cell::OnceCell::new();
         let mut structs = BTreeMap::new();
         let mut modules = BTreeMap::new();
         for item in &file.items {
@@ -53,10 +156,11 @@ impl Fields {
                         .all(|a| a.path().is_ident("derive") || a.path().is_ident("doc"))
                         .then_some(start),
                 );
-                if matches!(s.vis, syn::Visibility::Public(_))
-                    && structs.get(&s.ident) == Some(&Some(start))
-                {
-                    out.exported.push(start);
+                let record = crate_visible(&s.vis) && known_record(&s.attrs, &scope, file);
+                let public = matches!(s.vis, syn::Visibility::Public(_))
+                    && structs.get(&s.ident) == Some(&Some(start));
+                if public || record {
+                    out.crate_fields.push(start);
                 }
                 for field in &s.fields {
                     if let Some(id) = &field.ident
@@ -64,10 +168,10 @@ impl Fields {
                     {
                         let offset = id.span().byte_range().start;
                         out.allowed.push(offset);
-                        if matches!(s.vis, syn::Visibility::Public(_))
-                            && matches!(field.vis, syn::Visibility::Public(_))
+                        if (public && matches!(field.vis, syn::Visibility::Public(_)))
+                            || (record && crate_visible(&field.vis))
                         {
-                            out.exported.push(offset);
+                            out.crate_fields.push(offset);
                         }
                     }
                 }

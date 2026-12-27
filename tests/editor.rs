@@ -815,6 +815,19 @@ fn crate_visible_record_preserves_rust_field_names_and_checks_helper_scope() {
         (model.to_string(), true),
         (format!("{attrs}{model}"), false),
         (
+            format!("{imports} use unknown::attr as serde;{attrs}{model}"),
+            false,
+        ),
+        (format!("{imports} opaque!();{attrs}{model}"), false),
+        (
+            format!("{imports} {attrs} #[serde(default)] {model}"),
+            false,
+        ),
+        (
+            format!("{imports} #[serde(rename_all=\"camelCase\")] {model}"),
+            false,
+        ),
+        (
             format!("use other::{{Deserialize,Serialize}};{attrs}{model}"),
             false,
         ),
