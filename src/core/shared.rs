@@ -223,7 +223,9 @@ impl Connection {
         projection: impl for<'a> FnOnce(&'a [u8], &'a [u8]) -> &'a [u8],
     ) -> Result<T> {
         let facts = if self.host.has_manifest() {
-            self.host.file_facts(id, &self.spec, uri, c)?
+            // Joint reads reauthorize and can reuse the H1 projection
+            // in memory. Drop the accompanying source before decoding.
+            self.host.read_with_facts(id, &self.spec, uri, c)?.facts
         } else {
             self.session
                 .facts(&self.session.view(&self.spec, uri)?, c)?
