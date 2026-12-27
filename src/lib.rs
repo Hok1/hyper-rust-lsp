@@ -129,6 +129,7 @@ struct Index {
     tauri: bool,
     configured_target: bool,
     fields: fields::Fields,
+    dot: Option<Box<fields::Dot>>,
     refs: Occurrences,
 
     defs: Vec<Symbol>,
@@ -630,10 +631,13 @@ impl Index {
         if let Some(counter) = &self.features.counter {
             counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        if let Ok(ast) = syn::parse_file(text) {
-            self.analyze(files, file, module, base, ast);
-        } else {
-            self.incomplete = true
+        match syn::parse_file(text) {
+            Ok(ast) => self.analyze(files, file, module, base, ast),
+            Err(e) => {
+                self.dot = fields::Dot::recover(text, e.span().byte_range().start, &self.features)
+                    .map(Box::new);
+                self.incomplete = true;
+            }
         }
     }
     fn analyze(&mut self, files: &Files, file: &str, module: &str, base: &str, mut ast: syn::File) {

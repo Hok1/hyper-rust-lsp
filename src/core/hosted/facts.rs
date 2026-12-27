@@ -145,7 +145,7 @@ fn check_returns(ast: &syn::File, c: &Cancellation) -> Checked<Vec<ReturnMismatc
     Ok(problems)
 }
 
-// v15 stores the start of the Hosted projection before both JSON values.
+// v16 stores the start of the Hosted projection before both JSON values.
 // Count without allocating a payload, then stream into the one leased buffer.
 struct Measure<'a> {
     len: usize,
@@ -241,7 +241,20 @@ pub(in crate::core) fn extract(
             index.refs.finish();
             leaf = Some(index);
         } else {
-            model.gap = true
+            model.gap = true;
+            check(c)?;
+            if let Some((error, _, _)) = syntax
+                && let Some(dot) = crate::fields::Dot::recover(text, error, features)
+            {
+                leaf = Some(Index {
+                    filename: file.into(),
+                    module: "@".into(),
+                    configured_target: crate::core::shared::library_projection(file, features),
+                    incomplete: true,
+                    dot: Some(Box::new(dot)),
+                    ..Index::default()
+                });
+            }
         }
         check(c)?;
         let packet = Packet {

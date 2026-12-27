@@ -696,3 +696,33 @@ fn bare_dot_completion_only_repairs_one_proven_receiver() {
         }
     }
 }
+
+#[test]
+fn bare_dot_draft_is_session_scoped_and_expires() {
+    let (rt, rust) = setup("struct Model{saved:u8}\nfn f(x:Model){x.}");
+    let (p, h) = rust.connect("a", 65536).unwrap();
+    let (other, clean) = rust.connect("b", 65536).unwrap();
+    let draft = Document {
+        uri: LIB.into(),
+        version: 2,
+    };
+    rt.apply(&[Change::Edit {
+        session: "a".into(),
+        document: draft.clone(),
+        text: "struct Model{draft:u8,extra:u8}\nfn f(x:Model){x.}".into(),
+    }])
+    .unwrap();
+    let a = Editor::new(&h, "a", &|| 1, Some(&p));
+    let b = Editor::new(&clean, "b", &|| 1, Some(&other));
+    let action = || Action::Completion {
+        position: pos(16),
+        trigger: Some('.'),
+    };
+    let c = Cancellation::default();
+    let page = a.run(a.query("draft", Some(draft), action(), 1), &c);
+    assert!(matches!(page.items.as_slice(),[Entry::Completion{label,..}] if label=="draft"));
+    let base = b.run(b.query("base", doc(), action(), 1), &c);
+    assert!(matches!(base.items.as_slice(),[Entry::Completion{label,..}] if label=="saved"));
+    rt.revoke();
+    assert!(a.run(page.next.unwrap(), &c).items.is_empty());
+}
