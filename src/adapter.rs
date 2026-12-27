@@ -505,7 +505,8 @@ impl Provider {
             && matches!(defs.as_slice(), [d]
                 if index.local_binding(file, &files[file], &q["position"], d)
                 && (!index.pending_modules
-                    || index.independent_function(file, &files[file], &q["position"], d)));
+                    || index.independent_function(file, &files[file], &q["position"], d)
+                    || index.independent_field(file, &files[file], &q["position"], d)));
         if index.incomplete || (needs_proof && !covered) {
             result["status"] = json!("partial");
             result["complete"] = json!(false);

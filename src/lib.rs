@@ -1222,6 +1222,84 @@ impl Index {
         matches!(imports.next(), Some((_, prefix, _, false)) if prefix.strip_suffix("::")==Some(owner))
             && imports.next().is_none()
     }
+    // A pending module elsewhere cannot change an explicit crate::child::Type
+    // when both participating files are unconditional, unique root children.
+    // Require original, non-recovered field evidence at both ends.
+    fn independent_field(&self, file: &str, text: &str, pos: &Value, d: &Symbol) -> bool {
+        if d.kind != Kind::Field || d.file.as_ref() == file {
+            return false;
+        }
+        let caller = &self.parts[file];
+        let target = &self.parts[d.file.as_ref()];
+        // These offsets were collected before cfg selection. Conditional
+        // records, fields and child declarations cannot supply this evidence.
+        if target.fields.crate_fields.binary_search(&d.start).is_err() {
+            return false;
+        }
+        let Some((root, source_name)) = caller.module.split_once("::") else {
+            return false;
+        };
+        let Some(offset) = self.offset_at(file, text, pos) else {
+            return false;
+        };
+        let Some((row, _)) = caller.refs.at(offset).next() else {
+            return false;
+        };
+        let Some(usage) = caller
+            .fields
+            .external
+            .iter()
+            .find(|u| u.root && u.at == row.start as usize)
+        else {
+            return false;
+        };
+        let (Some(child), Some(name)) =
+            (text.get(usage.child.clone()), text.get(usage.name.clone()))
+        else {
+            return false;
+        };
+        if target.module != format!("{root}::{child}") || child == source_name {
+            return false;
+        }
+        let unique = |module: &str| {
+            let mut matches = self.parts.values().filter(|p| p.module == module);
+            let first = matches.next()?;
+            matches.next().is_none().then_some(first)
+        };
+        let Some(parent) = unique(root) else {
+            return false;
+        };
+        if unique(&caller.module).is_none()
+            || unique(&target.module).is_none()
+            || ![source_name, child]
+                .iter()
+                .all(|n| parent.fields.children.iter().any(|v| v == n))
+        {
+            return false;
+        }
+        let owner = format!("{}::{name}", target.module);
+        let mut types = target
+            .defs
+            .iter()
+            .filter(|s| s.kind.is_type() && s.path == owner);
+        let Some(record) = types.next() else {
+            return false;
+        };
+        types.next().is_none()
+            && record.kind == Kind::Struct
+            && target
+                .fields
+                .crate_fields
+                .binary_search(&record.start)
+                .is_ok()
+            && d.path
+                .strip_prefix(&format!("{owner}::#field::"))
+                .is_some_and(|member| {
+                    target.source.as_ref().and_then(|s| s.get(d.start..d.end)) == Some(member)
+                        && text.get(row.start as usize..row.end as usize) == Some(member)
+                })
+    }
+
     // Only a closed, unbranched local binding can be independent of missing crates.
     // Never apply this proof to enumerations, failed lookups or damaged source.
     fn local_binding(&self, file: &str, text: &str, pos: &Value, target: &Symbol) -> bool {
