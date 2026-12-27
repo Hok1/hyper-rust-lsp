@@ -55,19 +55,8 @@ jobs:
                 }
               }
               if ($mode -in 'focused-json','focused-core') {
-                foreach ($pkg in 'serde_json','serde_core','serde','memchr','itoa','ryu','zmij') {
-                  if (Select-String -Path Cargo.lock -Pattern ('^name = "' + $pkg + '" = "$rev-$mode"
-              foreach ($name in 'session_id','project') {
-                $env:SITE = $name
-                cargo +stable test --offline --locked @flags --features sqlite --test manifest -- --exact public_snapshot --nocapture
-                if ($LASTEXITCODE) { exit $LASTEXITCODE }
-              }
-            }
-            Pop-Location
-          }
-) -Quiet) {
-                    $flags += @('--config',"profile.dev.package.$pkg.opt-level=2")
-                  }
+                foreach ($pkg in 'serde_json','serde_core','serde','memchr','itoa','zmij') {
+                  $flags += @('--config',"profile.dev.package.${pkg}.opt-level=2")
                 }
               }
               if ($mode -eq 'focused-core') {
