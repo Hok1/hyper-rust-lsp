@@ -1546,9 +1546,9 @@ impl Index {
                         // workspace has no pending module to trigger the local proof.
                         let inaccessible = matches!(defs, [d]
                             if d.kind == Kind::Function && d.path == path && d.file.as_ref() != file
-                            && part.fields.sibling_calls.contains(&(s.start as usize))
                             && self.parts.get(d.file.as_ref()).is_some_and(|target|
-                                self.unique_siblings(part,target)
+                                path.rsplit_once("::").is_some_and(|(module,_)| module==target.module)
+                                && self.unique_siblings(part,target)
                                 && target.fields.sibling_exports.binary_search(&d.start).is_err()));
                         inaccessible
                             || self.resolve_checked(path.to_owned()).1
