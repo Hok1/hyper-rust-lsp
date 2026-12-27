@@ -70,3 +70,5 @@ Windows x64，rustc/cargo 1.97.1，离线 debug。格式检查与当时的 Clipp
 运行 cargo test --locked --offline -j1 --features sqlite --test manifest 验证跨包重开、清单变化、会话草稿和缺模块。
 
 Rust facts v14 record byte offsets for direct typed receivers and unconditional fields. No locally inferred type is promoted to a navigation target.
+
+Rust facts v15 add offsets for explicitly qualified direct child receivers and exported fields. Resolve against the currently authorized Cargo graph at query time.

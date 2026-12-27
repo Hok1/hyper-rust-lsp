@@ -17,7 +17,7 @@ impl EditorProvider for RustProvider {
             language: "rust".into(),
             major: 1,
             config: serde_json::to_string(&self.target).expect("serializable target"),
-            index_version: 14,
+            index_version: 15,
             operations: if self.shared.is_some() {
                 vec![
                     Kind::Completion,
@@ -303,14 +303,47 @@ fn complete(
     let Some(part) = index.parts.get(file) else {
         return gap("module not reachable");
     };
-    if let Some((_, owner)) = part.fields.uses.iter().find(|(at, _)| *at == start) {
-        let Some(d) = part
-            .defs
+    let receiver = if let Some((_, owner)) = part.fields.uses.iter().find(|(at, _)| *at == start) {
+        part.defs
             .iter()
             .find(|d| d.start == *owner && d.kind == crate::Kind::Struct)
-        else {
-            return gap("unresolved receiver");
+            .map(|d| (d, &part.fields.allowed))
+    } else if let Some(usage) = part.fields.external.iter().find(|u| u.at == start) {
+        if usage.root && part.module.contains("::") {
+            return gap("crate path is outside this module");
+        }
+        let child = text.get(usage.child.clone()).ok_or(Status::Error)?;
+        let name = text.get(usage.name.clone()).ok_or(Status::Error)?;
+        let module = format!("{}::{child}", part.module);
+        let path = format!("{module}::{name}");
+        let mut targets = index.parts.values().filter(|p| p.module == module);
+        let Some(target) = targets.next() else {
+            return gap("module not available");
         };
+        if targets.next().is_some()
+            || index.incomplete
+            || index.relations().conditional.contains(&module)
+        {
+            return gap("module not proven");
+        }
+        let mut types = target
+            .defs
+            .iter()
+            .filter(|d| d.kind.is_type() && d.path == path);
+        let Some(d) = types.next() else {
+            return gap("no visible receiver declaration");
+        };
+        if types.next().is_some()
+            || d.kind != crate::Kind::Struct
+            || target.fields.exported.binary_search(&d.start).is_err()
+        {
+            return gap("unproven receiver type");
+        }
+        Some((d, &target.fields.exported))
+    } else {
+        None
+    };
+    if let Some((d, allowed)) = receiver {
         let scope = format!("{}::#field::", d.path);
         let skip = q
             .cursor
@@ -319,9 +352,7 @@ fn complete(
             .parse::<usize>()
             .map_err(|_| Status::Stale)?;
         let mut out = Batch {
-            partial_reason: Some(
-                "Only unconditional same-module fields of a directly typed receiver".into(),
-            ),
+            partial_reason: Some("Only proven visible fields of a directly typed receiver".into()),
             ..Default::default()
         };
         let mut count = 0;
@@ -331,8 +362,8 @@ fn complete(
             }
             let field = &owner.defs[*i];
             if field.kind != crate::Kind::Field
-                || field.file.as_ref() != file
-                || part.fields.allowed.binary_search(&field.start).is_err()
+                || field.file != d.file
+                || allowed.binary_search(&field.start).is_err()
             {
                 continue;
             }
