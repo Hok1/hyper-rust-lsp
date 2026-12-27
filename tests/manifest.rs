@@ -460,72 +460,309 @@ fn memory_manifest_reuses_only_reauthorized_matching_facts() {
     assert_eq!(budget.in_use(), 0);
 }
 
+#[test]
+fn public_snapshot() {
+    use hyper_lsp_core::editor::{Action, Editor, Entry, Scope, apply_edits};
+    use hyper_rust_lsp::core::TrustedLibraryTarget;
+    use std::time::Instant;
+    fn measure<T>(key: &str, r: &SharedRust, b: &Budget, mut f: impl FnMut() -> T) -> T {
+        let v = f();
+        let n = r.parses();
+        let mut times = vec![];
+        for _ in 0..20 {
+            let t = Instant::now();
+            std::hint::black_box(f());
+            times.push(t.elapsed().as_micros());
+        }
+        times.sort();
+        println!(
+            "metric {key} p95us={} parses20={} leasePeak={} us={times:?}",
+            times[18],
+            r.parses() - n,
+            b.peak()
+        );
+        v
+    }
+    for (path, lib, package) in [
+        ("public/desktop/src-tauri", "desktop_lib", "desktop"),
+        ("core-src", "hyper_lsp_core", "hyper-lsp-core"),
+    ] {
+        let aaw = package == "desktop";
+        let mut files = BTreeMap::new();
+        for rel in std::fs::read_to_string(if aaw { "snapshot.txt" } else { "cores.txt" })
+            .unwrap()
+            .lines()
+        {
+            files.insert(
+                format!("{ROOT}{rel}"),
+                Arc::<str>::from(std::fs::read_to_string(format!("{path}/{rel}")).unwrap()),
+            );
+        }
+        if aaw {
+            assert_eq!(files.len(), 245)
+        }
+        let files = Arc::new(Inventory(files));
+        let uri = format!("{ROOT}src/{}.rs", if aaw { "turn_changes" } else { "lib" });
+        let src = &files.0[&uri];
+        let at = |line: u32, needle: &str| {
+            let row = src.lines().nth(line as usize - 1).unwrap();
+            let byte = row.find(needle).unwrap();
+            Position {
+                line: line - 1,
+                character: row[..byte].encode_utf16().count() as u32,
+            }
+        };
+        let cache = std::env::current_dir()
+            .unwrap()
+            .join(format!("target/reopen-{package}"));
+        for pass in ["memory", "persist", "reopen"] {
+            let budget = Arc::new(Budget::new(100_000_000));
+            let rt = if pass == "memory" {
+                Runtime::new("w", ROOT, budget.clone())
+            } else {
+                Runtime::open_cached("w", ROOT, budget.clone(), &cache, 64_000_000)
+            }
+            .unwrap();
+            let rust = SharedRust::install_with_targets(
+                &rt,
+                ROOT,
+                lib,
+                2_000_000,
+                &[TrustedLibraryTarget {
+                    source: "rustc".into(),
+                    package: package.into(),
+                    library: lib.into(),
+                    triple: "x86_64-pc-windows-msvc".into(),
+                    target_os: "windows".into(),
+                    windows: true,
+                    test: true,
+                    features: None,
+                }],
+            )
+            .unwrap();
+            let session = rt.session("a").unwrap();
+            let bind = || {
+                rust.bind_with_files(session.clone(), files.clone(), 16_000_000)
+                    .unwrap()
+            };
+            let (p, h) = bind();
+            let c = Cancellation::default();
+            let doc = Document {
+                uri: uri.clone(),
+                version: 1,
+            };
+            let pos = if aaw {
+                at(990, "save(")
+            } else {
+                at(131, "LanguageProvider")
+            };
+            let q:Request=serde_json::from_value(serde_json::json!({"contract":"H1","workspaceId":"w","requestId":"probe","sessionId":"a","revision":h.revision(),"operation":"definition","document":doc,"position":pos})).unwrap();
+            let mut ops = vec![Operation::Definition, Operation::References];
+            if !aaw {
+                ops.push(Operation::Implementation)
+            }
+            for op in ops {
+                let mut ask = q.clone();
+                if op != Operation::Definition {
+                    ask.include_declaration = Some(false);
+                }
+                let key = format!("{package}_{op:?}");
+                ask.operation = op;
+                let fetch = || collect(&p, &h, &ask, &c);
+                let page = if pass == "memory" {
+                    measure(&key, &rust, &budget, fetch)
+                } else {
+                    fetch()
+                };
+                let hits: Vec<_> = page
+                    .items
+                    .iter()
+                    .take(12)
+                    .map(|i| format!("{}:{}:{:?}", i.uri, i.range.start.line + 1, i.confidence))
+                    .collect();
+                println!(
+                    "h1 {key} {pass} {:?} {:?} direct={} complete={} rows={} {hits:?}",
+                    page.status,
+                    page.reason,
+                    page.direct(&ask).is_some(),
+                    page.complete,
+                    page.items.len()
+                );
+            }
+            if pass != "memory" {
+                let st = rt.cache_stats().unwrap();
+                println!(
+                    "cache {package} {pass} parses={} hits={} writes={}",
+                    rust.parses(),
+                    st.hits,
+                    st.writes
+                );
+                continue;
+            }
+            if !aaw {
+                continue;
+            }
+            let e = Editor::new(&h, "a", &|| 1, Some(&p));
+            let ask = |action| e.run(e.query("e", Some(doc.clone()), action, 50), &c);
+            let mut prefix = pos;
+            prefix.character += 2;
+            for (key, act) in [
+                (
+                    "qualified",
+                    Action::Completion {
+                        position: prefix,
+                        trigger: None,
+                    },
+                ),
+                ("local_hover", Action::Hover(at(230, "lines("))),
+                ("local_sig", Action::SignatureHelp(at(586, "path)?"))),
+                ("cross_hover", Action::Hover(pos)),
+                ("cross_sig", Action::SignatureHelp(at(990, "owner,"))),
+                ("clean", Action::Diagnostics(Scope::File)),
+            ] {
+                let page = measure(key, &rust, &budget, || ask(act.clone()));
+                let summary = format!("{:?}", page.items);
+                println!(
+                    "editor {key} {:?} {:?} {}",
+                    page.status,
+                    page.reason,
+                    summary.chars().take(400).collect::<String>()
+                );
+            }
+            let fail = ask(Action::SignatureHelp(at(230, "let ")));
+            assert!(fail.items.is_empty());
+            let cancel = Cancellation::default();
+            cancel.cancel();
+            assert_eq!(collect(&p, &h, &q, &cancel).status, Status::Cancelled);
+            let original = "let a = lines(before);";
+            for (version, text) in [
+                (2, src.replacen(original, "let a=lines(before);", 1)),
+                (3, src.replacen(original, "let a = lines(before)", 1)),
+            ] {
+                assert_ne!(text, src.as_ref());
+                let mut draft = doc.clone();
+                draft.version = version;
+                rt.apply(&[Change::Edit {
+                    session: "a".into(),
+                    document: draft.clone(),
+                    text: text.clone().into(),
+                }])
+                .unwrap();
+                assert_eq!(collect(&p, &h, &q, &c).status, Status::Stale);
+                let (pp, hh) = bind();
+                let ed = Editor::new(&hh, "a", &|| 1, Some(&pp));
+                let run = |action| ed.run(ed.query("fix", Some(draft.clone()), action, 50), &c);
+                if version == 2 {
+                    let a = Action::Format {
+                        selection: Some(Range {
+                            start: Position {
+                                line: 229,
+                                character: 0,
+                            },
+                            end: Position {
+                                line: 230,
+                                character: 0,
+                            },
+                        }),
+                        newline: "\n".into(),
+                        style: "default".into(),
+                    };
+                    let out = measure("format", &rust, &budget, || run(a.clone()));
+                    println!("format {:?} {:?}", out.status, out.reason);
+                    if let [Entry::Format { edits, .. }] = out.items.as_slice() {
+                        assert_eq!(apply_edits(&text, edits).unwrap(), src.as_ref());
+                        println!("format exact");
+                    }
+                } else {
+                    let out = measure("diagnostic", &rust, &budget, || {
+                        run(Action::Diagnostics(Scope::File))
+                    });
+                    println!(
+                        "diagnostic {:?} {:?} {:?}",
+                        out.status,
+                        out.reason,
+                        out.items.first()
+                    );
+                    if let Some(Entry::Diagnostic { id, location, .. }) = out.items.first() {
+                        let a = Action::CodeActions {
+                            diagnostic_id: id.clone(),
+                            range: location.range,
+                        };
+                        let fix = measure("quickfix", &rust, &budget, || run(a.clone()));
+                        println!("fix {:?} {:?}", fix.status, fix.reason);
+                        if let [Entry::CodeAction { edits, .. }] = fix.items.as_slice() {
+                            assert_eq!(apply_edits(&text, edits).unwrap(), src.as_ref());
+                            println!("quickfix exact");
+                        }
+                        assert!(
+                            run(Action::CodeActions {
+                                diagnostic_id: "wrong".into(),
+                                range: location.range
+                            })
+                            .items
+                            .is_empty()
+                        );
+                    }
+                }
+            }
+            let new_uri = format!("{ROOT}src/q106_new.rs");
+            rt.apply(&[Change::Edit {
+                session: "a".into(),
+                document: Document {
+                    uri: new_uri.clone(),
+                    version: 1,
+                },
+                text: "fn extra(){}".into(),
+            }])
+            .unwrap();
+            let (_p2, h2) = bind();
+            assert!(h2.list().contains(&new_uri));
+            let peer = rt.session("b").unwrap();
+            assert!(!peer.handle().list().contains(&new_uri));
+            rt.revoke();
+            assert!(collect(&p, &h, &q, &c).items.is_empty());
+            println!("controls passed");
+        }
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn editor_reuses_manifest_facts_and_still_checks_access() {
     use hyper_lsp_core::editor::{Action, Editor, Entry, Scope};
-    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicBool,Ordering::Relaxed};
     struct Inputs(AtomicBool);
     impl WorkspaceFiles for Inputs {
-        fn visit(&self, _: &Cancellation, f: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+        fn visit(&self,_:&Cancellation,f:&mut dyn FnMut(&str)->Result<()>)->Result<()>{
             f("file:///pair/Cargo.toml")?;
             f("file:///pair/src/lib.rs")
         }
-        fn read(&self, uri: &str) -> Result<Arc<str>> {
+        fn read(&self,uri:&str)->Result<Arc<str>>{
             match uri {
-                "file:///pair/Cargo.toml" => Ok("[package]\nname='pair'".into()),
-                "file:///pair/src/lib.rs" if !self.0.load(Relaxed) => {
-                    Ok("fn add(a:i32,b:i32)->i32{a+b}\nfn f(){add(1,2);}".into())
-                }
-                _ => Err(Error::Denied),
+                "file:///pair/Cargo.toml"=>Ok("[package]\nname='pair'".into()),
+                "file:///pair/src/lib.rs" if !self.0.load(Relaxed)=>Ok("fn add(a:i32,b:i32)->i32{a+b}\nfn f(){add(1,2);}".into()),
+                _=>Err(Error::Denied),
             }
         }
     }
-    let rt = Runtime::new("w", ROOT, Arc::new(Budget::new(8 << 20))).unwrap();
-    let rust = SharedRust::install(&rt, ROOT, "pair", 1 << 20).unwrap();
-    let files = Arc::new(Inputs(false.into()));
-    let (p, h) = rust
-        .bind_with_files(rt.session("a").unwrap(), files.clone(), 65536)
-        .unwrap();
-    let editor = Editor::new(&h, "a", &|| 1, Some(&p));
-    let doc = Document {
-        uri: "file:///pair/src/lib.rs".into(),
-        version: 1,
-    };
-    let run = |action| {
-        editor.run(
-            editor.query("e", Some(doc.clone()), action, 10),
-            &Cancellation::default(),
-        )
-    };
-    let hover = Action::Hover(Position {
-        line: 1,
-        character: 7,
-    });
+    let rt=Runtime::new("w",ROOT,Arc::new(Budget::new(8<<20))).unwrap();
+    let rust=SharedRust::install(&rt,ROOT,"pair",1<<20).unwrap();
+    let files=Arc::new(Inputs(false.into()));
+    let (p,h)=rust.bind_with_files(rt.session("a").unwrap(),files.clone(),65536).unwrap();
+    let editor=Editor::new(&h,"a",&||1,Some(&p));
+    let doc=Document{uri:"file:///pair/src/lib.rs".into(),version:1};
+    let run=|action| editor.run(editor.query("e",Some(doc.clone()),action,10),&Cancellation::default());
+    let hover=Action::Hover(Position{line:1,character:7});
     for _ in 0..2 {
-        let sig = run(Action::SignatureHelp(Position {
-            line: 1,
-            character: 13,
-        }));
-        assert!(matches!(
-            sig.items.as_slice(),
-            [Entry::SignatureHelp {
-                active_parameter: Some(1),
-                ..
-            }]
-        ));
-        assert!(
-            matches!(run(hover.clone()).items.as_slice(),[Entry::Hover{source,..}] if source.range.start.line==0)
-        );
-        assert_eq!(
-            run(Action::Diagnostics(Scope::File)).status,
-            Status::Partial
-        );
-        assert_eq!(rust.parses(), 1);
+        let sig=run(Action::SignatureHelp(Position{line:1,character:13}));
+        assert!(matches!(sig.items.as_slice(),[Entry::SignatureHelp{active_parameter:Some(1),..}]));
+        assert!(matches!(run(hover.clone()).items.as_slice(),[Entry::Hover{source,..}] if source.range.start.line==0));
+        assert_eq!(run(Action::Diagnostics(Scope::File)).status,Status::Partial);
+        assert_eq!(rust.parses(),1);
         assert!(h.list().is_empty());
     }
-    files.0.store(true, Relaxed);
-    let denied = run(hover);
+    files.0.store(true,Relaxed);
+    let denied=run(hover);
     assert!(!denied.complete && denied.items.is_empty());
-    assert_eq!(rust.parses(), 1);
+    assert_eq!(rust.parses(),1);
 }
