@@ -286,7 +286,9 @@ fn stdio_large_disk_save_preserves_draft_and_reads_utf8_tail() {
         disk.write_all("pub fn 尾部(){}".as_bytes()).unwrap();
     }
     assert!(path.metadata().unwrap().len() > 20_000_000);
-    send(json!({"method":"textDocument/didSave","params":{"textDocument":doc,"text":"fn spoof(){}"}}));
+    send(
+        json!({"method":"textDocument/didSave","params":{"textDocument":doc,"text":"fn spoof(){}"}}),
+    );
     send(
         json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":uri.as_str(),"version":2},"contentChanges":[{"text":"fn late(){}"}]}}),
     );
@@ -295,7 +297,17 @@ fn stdio_large_disk_save_preserves_draft_and_reads_utf8_tail() {
     send(json!({"method":"textDocument/didClose","params":{"textDocument":doc}}));
     send(list(4));
     let disk = receive();
-    send(json!({"id":5,"method":"shutdown"}));
+    std::fs::write(&path, [0xff]).unwrap();
+    send(json!({"method":"textDocument/didSave","params":{"textDocument":doc}}));
+    send(list(5));
+    let invalid = receive();
+    std::fs::write(&path, "fn restored(){}").unwrap();
+    send(
+        json!({"method":"workspace/didChangeWatchedFiles","params":{"changes":[{"type":2,"uri":uri.as_str()}]}}),
+    );
+    send(list(6));
+    let restored = receive();
+    send(json!({"id":7,"method":"shutdown"}));
     receive();
     send(json!({"method":"exit"}));
     assert!(child.wait().unwrap().success());
@@ -305,4 +317,6 @@ fn stdio_large_disk_save_preserves_draft_and_reads_utf8_tail() {
     std::fs::remove_dir(dir).unwrap();
     assert_eq!(draft["result"][0]["name"], "draft");
     assert_eq!(disk["result"][0]["name"], "尾部");
+    assert!(invalid["result"].as_array().unwrap().is_empty());
+    assert_eq!(restored["result"][0]["name"], "restored");
 }

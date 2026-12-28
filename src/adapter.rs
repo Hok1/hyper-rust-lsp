@@ -1,4 +1,8 @@
+#[path = "stdio.rs"]
+mod stdio;
 use super::*;
+#[doc(hidden)]
+pub use stdio::serve_stdio;
 pub struct Provider {
     dependencies: Map<(String, String), Provider>,
     pub(super) features: Arc<Features>,
@@ -276,7 +280,9 @@ impl Provider {
         if self.used_overlays() > budget {
             return Err("budgetExceeded");
         }
-        let content: std::sync::Arc<str> = text.into();
+        Ok(self.commit_saved(file, text.into(), budget))
+    }
+    fn commit_saved(&mut self, file: String, content: Arc<str>, budget: usize) -> u64 {
         self.files.insert(file.clone(), content.clone());
         self.index = Index::build(&self.files, Some(&self.index), &self.features);
         for s in self.sessions.values_mut() {
@@ -287,7 +293,7 @@ impl Provider {
         }
         self.budget = budget;
         self.revision += 1;
-        Ok(self.revision)
+        self.revision
     }
     fn used_overlays(&self) -> usize {
         self.sessions

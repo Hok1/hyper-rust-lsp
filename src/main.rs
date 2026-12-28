@@ -1,60 +1,10 @@
-use hyper_rust_lsp::{Provider, create_provider};
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 use url::Url;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-fn load(root: &Path, w: &str) -> Result<Provider> {
-    let root = root.canonicalize()?;
-    let uri = Url::from_directory_path(&root).map_err(|_| "invalid root")?;
-    let files = read_sources(&root)?;
-    Ok(create_provider(uri.as_str(), w, borrow_sources(&files))?)
-}
-fn borrow_sources(files: &[(String, String)]) -> Vec<(&str, &str)> {
-    files
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect()
-}
+mod scan;
 fn read_sources(root: &Path) -> Result<Vec<(String, String)>> {
-    let mut stack = vec![root.to_owned()];
-    let mut visited = std::collections::BTreeSet::new();
-    let mut files = vec![];
-    let mut left = 20_000_000u64;
-    while let Some(dir) = stack.pop() {
-        if !visited.insert(dir.canonicalize()?) {
-            continue;
-        }
-        for ent in fs::read_dir(dir)? {
-            let ent = ent?;
-            let path = ent.path();
-            let ty = ent.file_type()?;
-            if ty.is_symlink() || !path.canonicalize()?.starts_with(root) {
-                continue;
-            }
-            if ty.is_dir() {
-                if !matches!(
-                    ent.file_name().to_str(),
-                    Some("target" | ".git" | "node_modules")
-                ) {
-                    stack.push(path)
-                }
-            } else if ty.is_file()
-                && (path.ends_with("Cargo.toml") || path.extension().is_some_and(|e| e == "rs"))
-            {
-                left = left
-                    .checked_sub(ent.metadata()?.len() + 128)
-                    .ok_or("budgetExceeded")?;
-                files.push((
-                    path.strip_prefix(root)?
-                        .to_str()
-                        .ok_or("invalid filename")?
-                        .replace('\\', "/"),
-                    fs::read_to_string(path)?,
-                ));
-            }
-        }
-    }
-    Ok(files)
+    scan::sources(root, Some(20_000_000))
 }
 fn execute() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
@@ -96,7 +46,7 @@ fn execute() -> Result<()> {
 }
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("--stdio") {
-        if let Err(e) = stdio::serve() {
+        if let Err(e) = hyper_rust_lsp::serve_stdio() {
             eprintln!("{e}");
             std::process::exit(1)
         }
@@ -110,6 +60,5 @@ fn main() {
         std::process::exit(1)
     }
 }
-mod stdio;
 
 mod oneshot;
