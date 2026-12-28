@@ -17,6 +17,25 @@ pub struct RustProvider {
     binding: Mutex<Option<Binding>>,
     target: Option<Arc<TrustedLibraryTarget>>,
 }
+// The binding already owns its input lease. Only concurrently retained
+// inputs exceeding it need additional Core reservations, scoped to this query.
+pub(super) struct LiveInputs {
+    host: Arc<dyn HostServices>,
+    state: Mutex<(usize, Vec<Lease>)>,
+}
+impl LiveInputs {
+    pub(super) fn retain(&self, bytes: usize) -> Result<()> {
+        let mut state = self.state.lock().map_err(|_| Error::Unavailable)?;
+        if bytes > state.0 {
+            let extra = self.host.reserve(bytes - state.0)?;
+            state.1.push(extra);
+            state.0 = 0;
+        } else {
+            state.0 -= bytes;
+        }
+        Ok(())
+    }
+}
 struct Binding {
     workspace: String,
     capacity: usize,
@@ -118,6 +137,10 @@ impl RustProvider {
             .ok_or(Error::Denied)?;
         let mut files = Files::new();
         let mut left = b.capacity;
+        let live = Arc::new(LiveInputs {
+            host: h.host.clone(),
+            state: Mutex::new((b.capacity, Vec::new())),
+        });
         let mut document_seen = r.document.is_none();
         let manifest = h.has_manifest();
         let mut requested = None;
@@ -139,8 +162,8 @@ impl RustProvider {
             {
                 return Err(Error::Denied);
             }
-            if manifest && self.shared.is_some() && uri.ends_with(".rs") {
-                left = left.checked_sub(path.len()).ok_or(Error::BudgetExceeded)?;
+            if self.shared.is_some() && uri.ends_with(".rs") {
+                live.retain(path.len())?;
                 let name = path.into_owned();
                 if let Some(d) = r.document.as_ref().filter(|d| d.uri == uri) {
                     requested = Some((name.clone(), d));
@@ -164,9 +187,13 @@ impl RustProvider {
                 }
                 document_seen = true;
             }
-            left = left
-                .checked_sub(path.len() + snapshot.text.len())
-                .ok_or(Error::BudgetExceeded)?;
+            if self.shared.is_some() {
+                live.retain(path.len() + snapshot.text.len())?;
+            } else {
+                left = left
+                    .checked_sub(path.len() + snapshot.text.len())
+                    .ok_or(Error::BudgetExceeded)?;
+            }
             if files.insert(path.into_owned(), snapshot.text).is_some() {
                 return Err(Error::Invalid);
             }
@@ -183,22 +210,16 @@ impl RustProvider {
             return Err(Error::Missing);
         }
         if let Some(connection) = &self.shared {
-            let remaining = Mutex::new(left);
             let features = &b.engine.features;
             let read = |file: &str, configured: bool| {
-                let Some(uri) = deferred.get(file) else {
-                    return Ok(crate::LeafSource {
-                        text: files[file].clone(),
-                        bind_occurrences: true,
-                        analyzed: None,
-                    });
-                };
+                let uri = deferred.get(file).ok_or(Error::Missing)?;
                 // Only request a projection the live Cargo context can consume.
-                let analyzed = if configured == shared::library_projection(file, features) {
-                    Some(h.read_with_facts(&r.session_id, &connection.spec, uri, c)?)
-                } else {
-                    None
-                };
+                let analyzed =
+                    if manifest && configured == shared::library_projection(file, features) {
+                        Some(h.read_with_facts(&r.session_id, &connection.spec, uri, c)?)
+                    } else {
+                        None
+                    };
                 let plain;
                 let snap = if let Some(pair) = &analyzed {
                     &pair.snapshot
@@ -215,11 +236,20 @@ impl RustProvider {
                 if snap.revision != r.revision {
                     return Err(Error::Stale);
                 }
-                let mut bytes = remaining.lock().map_err(|_| Error::Unavailable)?;
-                *bytes = bytes
-                    .checked_sub(snap.text.len())
-                    .ok_or(Error::BudgetExceeded)?;
+                let caller = requested.as_ref().is_some_and(|(name, _)| name == file);
+                // Joint reads hold the source lease until this leaf is bound.
+                // Plain reads need an explicit temporary reservation.
+                let temporary = if caller {
+                    live.retain(snap.text.len())?;
+                    None
+                } else if analyzed.is_none() {
+                    Some(h.host.reserve(snap.text.len())?)
+                } else {
+                    None
+                };
                 Ok(crate::LeafSource {
+                    release: (!caller).then(|| live.clone()),
+                    _temporary: temporary,
                     // Definitions (including editor lookups) only resolve uses at
                     // the requested position. All files still supply declarations,
                     // aliases, visibility, cfg and other relations.
@@ -246,17 +276,12 @@ impl RustProvider {
                 if snap.version != d.version || snap.revision != r.revision {
                     return Err(Error::Stale);
                 }
-                if snap.text.len() > *remaining.lock().map_err(|_| Error::Unavailable)? {
-                    return Err(Error::BudgetExceeded);
-                }
+                live.retain(snap.text.len())?;
                 files.insert(name.clone(), snap.text);
-            }
-            if manifest {
-                for (path, part) in &index.parts {
-                    if let Some(text) = &part.source {
-                        files.insert(path.clone(), text.clone());
-                    }
-                }
+            } else if let Some((name, _)) = &requested
+                && let Some(text) = &index.parts[name].source
+            {
+                files.insert(name.clone(), text.clone());
             }
             if h.revision() != r.revision {
                 return Err(Error::Stale);
