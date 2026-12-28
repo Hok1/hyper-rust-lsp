@@ -506,7 +506,7 @@ impl Index {
                 }
                 if let Some(live) = &input.release {
                     let unique = Arc::get_mut(&mut part).ok_or(hyper_lsp_core::Error::Conflict)?;
-                    live.retain(unique.release_source(c)?)?;
+                    unique.release_source(c, |bytes| live.retain(bytes))?;
                 }
                 part
             }
