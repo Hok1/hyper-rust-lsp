@@ -645,3 +645,111 @@ fn joint_read_releases_each_sibling_before_loading_the_next() {
     drop((p, h));
     assert_eq!(budget.in_use(), 0);
 }
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn uncalibrated_manifest_measures_source_scope_separately_from_fact_hits() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    #[derive(Default)]
+    struct Meter {
+        visits: AtomicUsize,
+        entries: AtomicUsize,
+        reads: AtomicUsize,
+        bytes: AtomicUsize,
+        skipped: AtomicUsize,
+    }
+    impl WorkspaceFiles for Meter {
+        fn visit(&self, c: &Cancellation, f: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+            self.visits.fetch_add(1, Relaxed);
+            for name in ["Cargo.toml".to_string(), "src/lib.rs".to_string()]
+                .into_iter()
+                .chain(
+                    (0..210).flat_map(|i| [format!("src/m{i}.rs"), format!("src/unlinked{i}.rs")]),
+                )
+            {
+                if c.cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                self.entries.fetch_add(1, Relaxed);
+                f(&format!("{ROOT}{name}"))?;
+            }
+            Ok(())
+        }
+        fn read(&self, u: &str) -> Result<Arc<str>> {
+            self.reads.fetch_add(1, Relaxed);
+            let t = match u.strip_prefix(ROOT).ok_or(Error::Denied)? {
+                "Cargo.toml" => "[package]\nname='large'\nversion='1.0.0'".to_owned(),
+                "src/lib.rs" => {
+                    (0..210).map(|i| format!("mod m{i};\n")).collect::<String>()
+                        + "fn check(){m209::tail();}"
+                }
+                name if name.starts_with("src/m") => format!(
+                    "pub const KEY:&str=\"{name}{}\";\npub fn tail(){{}}",
+                    "0123456789abcdef".repeat(6000)
+                ),
+                _ => {
+                    self.skipped.fetch_add(1, Relaxed);
+                    return Err(Error::Denied);
+                }
+            };
+            self.bytes.fetch_add(t.len(), Relaxed);
+            Ok(t.into())
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("rust-access-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let files = Arc::new(Meter::default());
+    for mode in ["cold", "reopen"] {
+        let budget = Arc::new(Budget::new(100_000_000));
+        let rt = Runtime::open_cached("w", ROOT, budget.clone(), &dir, 64_000_000).unwrap();
+        let rust = SharedRust::install(&rt, ROOT, "large", 2_000_000).unwrap();
+        let (p, h) = rust
+            .bind_with_files(rt.session("a").unwrap(), files.clone(), 20_000_000)
+            .unwrap();
+        let q:Request=serde_json::from_value(serde_json::json!({"contract":"H1","workspaceId":"w","requestId":"tail","sessionId":"a","revision":h.revision(),"operation":"definition","document":{"uri":format!("{ROOT}src/lib.rs"),"version":1},"position":{"line":210,"character":19}})).unwrap();
+        for round in 0..2 {
+            let c = Cancellation::default();
+            let before = rt.cache_stats().unwrap();
+            let parses = rust.parses();
+            let now = std::time::Instant::now();
+            let page = collect(&p, &h, &q, &c);
+            let elapsed = now.elapsed();
+            let delta = rust.parses() - parses;
+            let hits = rt.cache_stats().unwrap().hits - before.hits;
+            let reads = files.reads.swap(0, Relaxed);
+            let bytes = files.bytes.swap(0, Relaxed);
+            println!(
+                "manifest_uncalibrated {mode} {round} visit_calls={} entries={} reads={reads} bytes={bytes} sqlite_hits={hits} parses={delta} peak_lease={} elapsed={elapsed:?}",
+                files.visits.swap(0, Relaxed),
+                files.entries.swap(0, Relaxed),
+                budget.peak()
+            );
+            let d = page.direct(&q).unwrap();
+            assert_eq!(d.uri, format!("{ROOT}src/m209.rs"));
+            assert_eq!(
+                d.range.start,
+                Position {
+                    line: 1,
+                    character: 7
+                }
+            );
+            assert_eq!(files.skipped.load(Relaxed), 0);
+            if mode == "cold" && round == 0 {
+                assert!(bytes > 20_000_000);
+                assert_eq!(delta, 211);
+            } else {
+                assert_eq!(delta, 0);
+            }
+            if mode == "reopen" && round == 0 {
+                assert_eq!(hits, 211);
+            }
+        }
+        rt.revoke();
+        let denied = collect(&p, &h, &q, &Cancellation::default());
+        assert!(denied.items.is_empty() && !denied.complete);
+        assert_eq!(files.reads.load(Relaxed), 0);
+        drop((p, h, rust, rt));
+        assert_eq!(budget.in_use(), 0);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
