@@ -39,9 +39,11 @@ jobs:
                   raise SystemExit('Expected one pinned Core')
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets --all-features --offline --locked -- -D warnings
+      - name: Rust semantic architecture and source access
+        run: cargo test --offline --locked --features sqlite --test architecture --test manifest -- --test-threads=1 --nocapture
       - run: cargo test --offline --locked --workspace
       - run: cargo test --offline --locked --workspace --no-default-features
-      - run: cargo test --offline --locked --features sqlite --test persisted --test manifest --test shared -- --test-threads=1 --nocapture
+      - run: cargo test --offline --locked --features sqlite --test persisted --test shared -- --test-threads=1 --nocapture
       - run: cargo test --offline --locked --test lookup -- --ignored --exact sample_symbol_pages --nocapture
       - run: cargo test --offline --locked --test lookup -- --ignored --exact sample_core_leases --nocapture
       - run: cargo tree --offline --locked --features sqlite -i hyper-lsp-core

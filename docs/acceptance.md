@@ -48,3 +48,37 @@ Windows PoC 使用 Desktop 主线 66d574437 的界面预览和较早 91342be67 �
 2. 每个语言仓自带 README、MIT、第三方许可、最小示例、能力表和已知限制。命名与可发布性上线前复查，首次发布需要明确授权。
 3. AAW 维护兼容清单，记录 Core、各语言、外部协议版本及 feature 集合。确认仅一份兼容 Core 类型与 SQLite 原生链接实现。集成失败时回退同一组已验证版本，关闭失败语言仍保留基础搜索。
 4. 缓存格式带版本。旧版不读无法理解的新格式，按独立版本目录安全重建。跨仓变更先加兼容适配，再迁移消费者，最后移除旧接口。
+
+## Rust hosted query architecture
+
+Production semantic code obtains workspace inputs through Core handles. The standalone
+process owns initial input collection in main.rs, scan.rs, oneshot.rs and stdio.rs.
+Hosted code may not delegate to those readers, launch project tools, open a database,
+or maintain a shadow persistent index. Windows CI runs tests/architecture.rs on the
+semantic source tree, including new modules, with injected bad examples. This is a
+syntactic boundary check, not a type checker or a sandbox. Review new dependencies,
+indirection and changes to the standalone boundary explicitly.
+
+The authoritative Rust behavior register is [limits.md](limits.md). Changes to inputs,
+exclusions, fallback, defaults, capacity or time limits must update it with units,
+scope, authorization, impact and boundary tests. Internal page sizes must not cap totals.
+
+### Query acceptance
+
+Run cargo test --locked --offline --features sqlite --test architecture --test manifest
+-- --test-threads=1 --nocapture. The uncalibrated manifest fixture reports per query
+visit calls, entries delivered, source read callbacks and UTF-8 bytes returned, SQLite
+hits, actual parser invocations, elapsed time and explicit peak leases. Callback counts
+do not measure physical I/O. Leases do not measure process or Desktop tree memory.
+The tail definition must survive more than 20 MB of reachable input and reopen with
+no parses. Reading an unlinked source or any source after revoke fails the test.
+
+A trusted Ready revision additionally requires a continuous watch generation and
+complete authorized candidate index. First, repeated and calibrated restart queries must
+avoid repository-wide visits, reads, hashing and parsing. Compare equivalent graphs
+with unrelated branches added, require identical targets and record necessary paths.
+Same-size writes, creates, deletes, renames, close, revoke, root changes and watcher
+loss/overflow must invalidate the affected proofs before reuse. Check isolated drafts,
+stale tickets, cancellation and honest Partial. A missing proof requires full safe
+resolution or an explicit incomplete answer. The current manifest API supplies no
+continuous watch proof. The uncalibrated test cannot certify Ready or Desktop UI gates.
