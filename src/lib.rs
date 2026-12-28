@@ -1,5 +1,6 @@
 mod bounded;
 mod fields;
+mod released;
 pub use bounded::bounded_crate;
 mod adapter;
 mod config;
@@ -154,6 +155,8 @@ struct Index {
     parts: Map<String, Arc<Index>>,
     #[serde(skip)]
     source: Option<Arc<str>>,
+    #[serde(skip)]
+    released: Option<Box<released::Released>>,
     filename: Arc<str>,
     module: String,
     #[serde(skip)]
@@ -206,6 +209,8 @@ fn join(base: &str, name: &str) -> String {
 }
 type Files = Map<String, std::sync::Arc<str>>;
 struct LeafSource {
+    release: Option<Arc<core::LiveInputs>>,
+    _temporary: Option<hyper_lsp_core::Lease>,
     bind_occurrences: bool,
     text: Arc<str>,
     analyzed: Option<hyper_lsp_core::shared::AnalyzedSnapshot>,
@@ -498,6 +503,10 @@ impl Index {
                     && let Some(leaf) = Arc::get_mut(&mut part)
                 {
                     leaf.activate_dot(caret, files);
+                }
+                if let Some(live) = &input.release {
+                    let unique = Arc::get_mut(&mut part).ok_or(hyper_lsp_core::Error::Conflict)?;
+                    unique.release_source(c, |bytes| live.retain(bytes))?;
                 }
                 part
             }
@@ -1145,7 +1154,11 @@ impl Index {
     fn position(&self, file: &str, text: &str, i: usize) -> Value {
         let lines = &self.parts[file].lines;
         let line = lines.partition_point(|&start| start <= i) - 1;
-        json!({"line":line,"character":text[lines[line]..i].encode_utf16().count()})
+        let character = match &self.parts[file].released {
+            Some(data) => data.units(lines[line], i),
+            None => text[lines[line]..i].encode_utf16().count(),
+        };
+        json!({"line":line,"character":character})
     }
 }
 struct MatchWindow {
@@ -1472,7 +1485,7 @@ impl Index {
             && d.path
                 .strip_prefix(&format!("{owner}::#field::"))
                 .is_some_and(|member| {
-                    target.source.as_ref().and_then(|s| s.get(d.start..d.end)) == Some(member)
+                    target.snippet(d.start..d.end) == Some(member)
                         && text.get(row.start as usize..row.end as usize) == Some(member)
                 })
     }
@@ -1540,7 +1553,7 @@ impl Index {
             .get(file)?
             .iter()
             .find(|(r, _)| r.contains(&offset))
-            .and_then(|(_, g)| self.parts.get(file)?.source.as_ref()?.get(g.clone()))
+            .and_then(|(_, g)| self.parts.get(file)?.snippet(g.clone()))
     }
     fn candidate(&self, defs: &[Symbol], file: &str, text: &str, p: &Value) -> bool {
         self.offset_at(file, text, p).is_some_and(|i| {
