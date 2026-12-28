@@ -958,6 +958,7 @@ fn prepared_scope_excludes_unrelated_siblings() {
     };
     #[derive(Default)]
     struct Trace {
+        digests: usize,
         calls: usize,
         entries: usize,
         bytes: usize,
@@ -970,6 +971,7 @@ fn prepared_scope_excludes_unrelated_siblings() {
     }
     impl WorkspaceFiles for Host {
         fn confirmed_digest(&self, u: &str) -> Result<Option<[u8; 32]>> {
+            self.trace.lock().unwrap().digests += 1;
             if self.epoch.load(SeqCst) == 3 && u.ends_with("noise7.rs") {
                 return Ok(None);
             }
@@ -1230,6 +1232,115 @@ fn prepared_scope_excludes_unrelated_siblings() {
             if n >= 2 {
                 assert!(got.direct(&ask).is_none());
             }
+        }
+        // Compare the full solver with the candidate path across revisions.
+        let edits = rt.session("edits").unwrap();
+        let (base, bh) = bind(edits.clone());
+        let mut ask = q.clone();
+        ask.session_id = "edits".into();
+        ask.revision = bh.revision();
+        assert_eq!(
+            collect(&base, &bh, &ask, &c).direct(&ask).unwrap().uri,
+            MODEL
+        );
+        let witness = bh
+            .host
+            .prepare_candidates("edits", rust.analysis(), &c)
+            .unwrap()
+            .unwrap();
+        // Even the same session cannot rebind without a revision advance.
+        assert!(!base.rebind_candidates(&bh, "edits", &witness, &c).unwrap());
+        assert_eq!(
+            collect(&base, &bh, &ask, &c).direct(&ask).unwrap().uri,
+            MODEL
+        );
+        let mut previous = (base, bh);
+        let child = format!("{ROOT}api/src/added.rs");
+        let manifest = format!("{ROOT}app/Cargo.toml");
+        let cargo = &host.inventory.0[&manifest];
+        let missing = cargo.replace("../api", "../zzz");
+        assert_ne!(&missing, cargo.as_ref());
+        assert_eq!(missing.len(), cargo.len());
+        for (i, statement) in [
+            "mod added; pub use added::Render;",
+            "mod added; pub use added::Render;",
+            "pub use noise7::Render;",
+            "mod added; pub use model::Render; #[cfg(feature=\"other\")] pub use added::Render;",
+            "pub use model::Render;",
+            "pub use model::Render;",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let edit = |uri: &str, body: &str| Change::Edit {
+                session: "edits".into(),
+                document: Document {
+                    uri: uri.into(),
+                    version: i as i64 + 2,
+                },
+                text: Arc::from(body),
+            };
+            let source = host.inventory.0[&lib].replace("pub use model::Render;", statement);
+            let mut delta = vec![edit(&lib, &source)];
+            match i {
+                0 => delta.push(edit(&child, "pub trait Render {}")),
+                1 => delta.push(edit(&child, "\npub trait Render {}")),
+                4 => delta.push(edit(&manifest, &missing)),
+                5 => delta.push(edit(&manifest, cargo)),
+                _ => {}
+            }
+            rt.apply(&delta).unwrap();
+            let stale = collect(&previous.0, &previous.1, &ask, &c);
+            assert_eq!(stale.status, Status::Stale);
+            assert!(!stale.complete && stale.items.is_empty());
+            let (oracle, oh) = bind(edits.clone());
+            ask.revision = oh.revision();
+            let expected = collect(&oracle, &oh, &ask, &c);
+            let (candidate, ch) = bind(edits.clone());
+            *host.trace.lock().unwrap() = Trace::default();
+            let stop = Cancellation::default();
+            stop.cancel();
+            assert!(matches!(
+                candidate.rebind_candidates(&ch, "edits", &witness, &stop),
+                Err(Error::Cancelled)
+            ));
+            assert!(matches!(
+                hb.host.rebind_candidates("b", &witness, &c),
+                Err(Error::Denied)
+            ));
+            let ready = candidate
+                .rebind_candidates(&ch, "edits", &witness, &c)
+                .unwrap();
+            let got = collect(&candidate, &ch, &ask, &c);
+            let t = std::mem::take(&mut *host.trace.lock().unwrap());
+            println!(
+                "transition {pass} {i} ready={ready} entries={} reads={} bytes={} status={:?}",
+                t.entries,
+                t.reads.len(),
+                t.bytes,
+                got.status
+            );
+            assert_eq!(
+                serde_json::to_value(&got).unwrap(),
+                serde_json::to_value(&expected).unwrap()
+            );
+            match i {
+                0 | 1 => {
+                    let d = got.direct(&ask).unwrap();
+                    assert_eq!(d.uri, child);
+                    assert_eq!(d.range.start.line, i as u32);
+                }
+                2 => assert!(got.direct(&ask).unwrap().uri.ends_with("noise7.rs")),
+                3 | 4 => assert!(got.direct(&ask).is_none()),
+                _ => assert_eq!(got.direct(&ask).unwrap().uri, MODEL),
+            }
+            assert_eq!(collect(&p, &h, &q, &c).direct(&q).unwrap().uri, MODEL);
+            assert!(ready);
+            assert_eq!(
+                t.digests, 0,
+                "unchanged saved coverage must not be recalibrated"
+            );
+            previous = (candidate, ch);
         }
         host.epoch.store(0, SeqCst);
         *host.trace.lock().unwrap() = Trace::default();
