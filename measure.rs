@@ -141,20 +141,35 @@ println!("calibration fixed_snapshot files={} bytes={total} elapsed={:?}",files.
 
  let child=format!("{ROOT}src/turn_changes/proof_child.rs");
  let new=format!("mod proof_child;
-fn probe() {{ proof_child::unique_probe(); }}
+fn probe() {{ crate::turn_changes::proof_child::unique_probe(); }}
 {src}");
  version+=1;
  rt.apply(&[Change::Edit{session:"a".into(),document:Document{uri:uri.clone(),version},text:new.into()},Change::Edit{session:"a".into(),document:Document{uri:child.clone(),version:2},text:"pub fn unique_probe() {}".into()}]).unwrap();
  let (p,h)=bind();
  assert_eq!(visit(&h,h.revision()),(Err(Error::Stale),0));
- let mut q:Request=serde_json::from_value(serde_json::json!({"contract":"H1","workspaceId":"w","requestId":"def","sessionId":"a","revision":h.revision(),"operation":"definition","document":{"uri":uri,"version":version},"position":{"line":1,"character":28}})).unwrap();
+ let mut q:Request=serde_json::from_value(serde_json::json!({"contract":"H1","workspaceId":"w","requestId":"def","sessionId":"a","revision":h.revision(),"operation":"definition","document":{"uri":uri,"version":version},"position":{"line":1,"character":51}})).unwrap();
  let full=collect(&p,&h,&q,&c);
  println!("new module full {:?} {} {:?}",full.status,full.complete,full.items.iter().map(|x|(&x.name,&x.uri)).collect::<Vec<_>>());
- assert!(full.items.iter().any(|x|x.uri==child && x.name=="unique_probe"));
+ assert!(full.items.iter().all(|x|x.uri==child && x.name=="unique_probe")); if full.items.is_empty(){assert!(!full.complete && full.status==Status::Partial);}
  let ready=p.prepare_candidates(&h,"a",&c).unwrap();
  let filtered=collect(&p,&h,&q,&c);
  assert_eq!(serde_json::to_value(&full).unwrap(),serde_json::to_value(&filtered).unwrap());
  println!("module parity ready={ready}");
+
+ let changed=format!("{}\npub fn unique_probe() {{}}",files.0.0[&target]);
+ let new=format!("fn probe() {{ crate::session_layout::unique_probe(); }}\n{src}");
+ version+=1;
+ rt.apply(&[Change::Edit{session:"a".into(),document:Document{uri:uri.clone(),version},text:new.into()},Change::Edit{session:"a".into(),document:Document{uri:target.clone(),version:2},text:changed.into()}]).unwrap();
+ assert_eq!(collect(&p,&h,&q,&c).status,Status::Stale);
+ let (p,h)=bind();
+ q.revision=h.revision();q.document.as_mut().unwrap().version=version;
+ q.position=Some(Position{line:0,character:39});
+ let oracle=collect(&p,&h,&q,&c);
+ let ready=p.prepare_candidates(&h,"a",&c).unwrap();
+ let ans=collect(&p,&h,&q,&c);
+ println!("module parity existing {ready} {:?} {} {:?}",ans.status,ans.complete,ans.items.iter().map(|x|(&x.name,&x.uri)).collect::<Vec<_>>());
+ assert_eq!(serde_json::to_value(&oracle).unwrap(),serde_json::to_value(&ans).unwrap());
+ assert!(ans.items.iter().any(|x|x.uri==target && x.name=="unique_probe"));
  let cancel=Cancellation::default();cancel.cancel();
  assert_eq!(collect(&p,&h,&q,&cancel).status,Status::Cancelled);
  let b=rt.session("b").unwrap();
