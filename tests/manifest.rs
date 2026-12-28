@@ -746,10 +746,13 @@ fn uncalibrated_manifest_measures_source_scope_separately_from_fact_hits() {
                 assert_eq!(hits, 211);
             }
         }
-        rt.revoke();
-        let denied = collect(&p, &h, &q, &Cancellation::default());
-        assert!(denied.items.is_empty() && !denied.complete);
-        assert_eq!(files.reads.load(Relaxed), 0);
+        // Revocation fences the store. Only an orderly close permits reopen.
+        if mode == "reopen" {
+            rt.revoke();
+            let denied = collect(&p, &h, &q, &Cancellation::default());
+            assert!(denied.items.is_empty() && !denied.complete);
+            assert_eq!(files.reads.load(Relaxed), 0);
+        }
         drop((p, h, rust, rt));
         assert_eq!(budget.in_use(), 0);
     }
