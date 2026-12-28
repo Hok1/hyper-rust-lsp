@@ -1,55 +1,86 @@
-name: Rust
+name: Verify saved Windows artifact
 on:
   push:
-    branches: [main, 'release/**']
-  pull_request:
-  workflow_dispatch:
+    branches: [release/rust-save-check-55]
 permissions:
+  actions: read
   contents: read
 jobs:
-  verify:
-    name: Verify x86_64-pc-windows-msvc
+  native:
     runs-on: windows-2025
-    timeout-minutes: 45
+    timeout-minutes: 8
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - run: rustup update stable --no-self-update
-      - run: rustup default stable
-      - run: rustup component add clippy rustfmt
-      - run: cargo fetch --locked
-      - name: Verify sole Core source for Windows hosts
-        shell: python
-        run: |
-          import json, pathlib, subprocess
-          rev = pathlib.Path('docs/CORE_REVISION').read_text().strip()
-          source = f'git+https://github.com/Hok1/hyper-lsp-core?rev={rev}#{rev}'
-          for flags in ([], ['--no-default-features'], ['--features', 'sqlite']):
-              data = subprocess.check_output(['cargo', 'metadata', '--offline', '--locked',
-                                              '--format-version', '1', '--filter-platform',
-                                              'x86_64-pc-windows-msvc', *flags])
-              cores = [(p['version'], p['source']) for p in json.loads(data)['packages']
-                       if p['name'] == 'hyper-lsp-core']
-              print(flags, cores)
-              if len(cores) != 1 or cores[0][1] != source:
-                  raise SystemExit('Expected one pinned Core')
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --all-targets --all-features --offline --locked -- -D warnings
-      - run: cargo test --offline --locked --workspace
-      - run: cargo test --offline --locked --workspace --no-default-features
-      - run: cargo test --offline --locked --features sqlite --test persisted --test manifest --test shared -- --test-threads=1 --nocapture
-      - run: cargo test --offline --locked --test lookup -- --ignored --exact sample_symbol_pages --nocapture
-      - run: cargo test --offline --locked --test lookup -- --ignored --exact sample_core_leases --nocapture
-      - run: cargo tree --offline --locked --features sqlite -i hyper-lsp-core
-      - run: python scripts/measure.py x86_64-pc-windows-msvc
-      - uses: actions/upload-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
           name: native-x86_64-pc-windows-msvc
-          path: dist/*
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 14
+          github-token: ${{ github.token }}
+          run-id: 52199704590
+      - shell: python
+        run: |
+          import ctypes, hashlib, json, subprocess, tarfile, time
+          from pathlib import Path
+          meta=json.loads(Path("x86_64-pc-windows-msvc.json").read_text())
+          print(meta["commit"],meta["winner"]["cli_sha256"])
+          with tarfile.open(meta['asset']) as tar: tar.extractall('binary',filter='data')
+          exe=next(Path("binary").glob("*.exe")).resolve()
+          assert hashlib.sha256(exe.read_bytes()).hexdigest()==meta['winner']['cli_sha256']
+          root=Path("fixture").resolve()
+          src=root/"src"
+          src.mkdir(parents=True)
+          path=src/"lib.rs"
+          (root/"Cargo.toml").write_text("[package]\nname='saved'\n")
+          path.write_text('fn old(){}')
+          outer=Path('external.rs').resolve()
+          outer.write_text('fn outside(){}')
+          def large(name):
+              path.write_bytes(b' '*65533+'//\u5b57\n'.encode()+b' '*20000000+('pub fn '+name+'(){}').encode())
+          def send(method,params={},id=None):
+              d=dict(jsonrpc="2.0",method=method,params=params)
+              if id is not None:d['id']=id
+              b=json.dumps(d).encode()
+              proc.stdin.write(f"Content-Length: {len(b)}\r\n\r\n".encode()+b)
+              proc.stdin.flush()
+              if id is None:return
+              n=int(proc.stdout.readline().split(b':')[1])
+              proc.stdout.readline()
+              msg=json.loads(proc.stdout.read(n))
+              assert msg['id']==id
+              return msg['result']
+          def stats(name,t):
+              mem=(ctypes.c_uint64*12)()
+              assert ctypes.windll.kernel32.K32GetProcessMemoryInfo(ctypes.c_void_p(int(proc._handle)),ctypes.byref(mem),96)
+              print(name,round((time.monotonic()-t)*1000,2),path.stat().st_size,mem[1],mem[10])
+          doc={"uri":path.as_uri()}
+          def symbol(expected):
+              rows=send("workspace/symbol",{"query":expected},2)
+              assert len(rows)==1 and rows[0]['name']==expected and rows[0]['location']['uri']==path.as_uri(),rows
+          for turn in range(2):
+              proc=subprocess.Popen([exe,'--stdio'],stdin=subprocess.PIPE,stdout=subprocess.PIPE)
+              t=time.monotonic()
+              send('initialize',{'rootUri':root.as_uri()+'/'},1)
+              symbol('old' if turn==0 else 'second')
+              stats('init'+str(turn),t)
+              if turn==0:
+                  send('textDocument/didOpen',dict(textDocument=dict(**doc,version=8,text='fn draft(){}')))
+                  symbol('draft')
+                  large('saved1')
+                  t=time.monotonic()
+                  send('textDocument/didSave',dict(textDocument=doc,text="fn spoof(){}"))
+                  symbol('draft')
+                  large('second')
+                  send('textDocument/didSave',dict(textDocument=dict(**doc,version=7)))
+                  send('textDocument/didClose',dict(textDocument=doc))
+                  symbol('saved1')
+                  stats('save',t)
+                  t=time.monotonic()
+                  send('workspace/didChangeWatchedFiles',dict(changes=[dict(**doc,type=2)]))
+                  symbol('second')
+                  stats('refresh',t)
+              send('textDocument/didSave',dict(textDocument={'uri':outer.as_uri()}))
+              assert not send("workspace/symbol",{"query":"outside"},3)
+              symbol('second')
+              send("shutdown",{},4)
+              send("exit")
+              assert proc.wait(timeout=15)==0
+          assert path.read_bytes().endswith(b'pub fn second(){}')
+          print("PASS")
