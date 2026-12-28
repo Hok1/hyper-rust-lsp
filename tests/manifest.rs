@@ -1024,10 +1024,11 @@ fn ready_scope_red() {
             .iter()
             .map(|&u| Change::Saved {
                 uri: u.into(),
-                text: host.inventory.0[u].clone(),
+                text: Arc::from(host.inventory.0[u].as_ref()),
             })
             .collect();
         rt.apply(&batch).unwrap();
+        drop(batch);
         let views = uris
             .iter()
             .map(|&u| session.view(rust.analysis(), u).unwrap())
