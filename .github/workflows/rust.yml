@@ -48,8 +48,10 @@ jobs:
       - shell: python
         run: |
           import sqlite3,pathlib
-          for path in pathlib.Path("target").glob("*-*/index-v1.sqlite"):
+          for path in pathlib.Path("target").glob("**/index-v1.sqlite"):
               db=sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True)
               print('layout',path.stat().st_size,db.execute("SELECT sql FROM sqlite_master WHERE name='shared_facts_v1'").fetchone())
               print('keys',db.execute("select count(*) from candidate_doc").fetchone(),db.execute("select count(*) from candidate_lookup").fetchone())
+              assert db.execute("select count(*) from candidate_doc").fetchone()[0]==0
+              assert db.execute("select count(*) from candidate_lookup").fetchone()[0]==0
               db.close()

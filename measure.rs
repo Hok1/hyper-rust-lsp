@@ -24,6 +24,15 @@ fn public_snapshot(){
  for cycle in 0..1{
  let cache=std::env::current_dir().unwrap().join(format!("target/{}-{cycle}",std::process::id()));
  for mode in ["seed","reopen"]{
+if mode=="reopen"{
+assert!(std::process::Command::new("python").arg("verify_keys.py").arg(&cache).arg("243").status().unwrap().success());
+let calibration=Instant::now();let mut total=0;
+for (uri,text) in &files.0.0{
+let path=uri.strip_prefix(ROOT).unwrap();
+let now=std::fs::read_to_string(format!("public/desktop/src-tauri/{path}")).unwrap();
+assert_eq!(now.as_str(),text.as_ref());total+=now.len();}
+println!("calibration fixed_snapshot files={} bytes={total} elapsed={:?}",files.0.0.len(),calibration.elapsed());
+}
  let budget=Arc::new(Budget::new(100_000_000));
  let rt=if mode=="memory"{Runtime::new("w",ROOT,budget.clone())}else{Runtime::open_managed("w",ROOT,budget.clone(),&cache,3<<30)}.unwrap();
  let rust=SharedRust::install_with_targets(&rt,ROOT,"desktop_lib",2_000_000,&[TrustedLibraryTarget{
@@ -166,6 +175,7 @@ fn dense_graph(){
  let uri=format!("{ROOT}src/lib.rs");let target=format!("{ROOT}src/part209.rs");
  let cache=tmp.join("cache");
  for mode in ["cold","reopen","edit"]{
+if mode=="reopen"{assert!(std::process::Command::new("python").arg("verify_keys.py").arg(&cache).arg("211").status().unwrap().success());}
  if mode=="edit" {let path=&files.0[&target];let orig=std::fs::read_to_string(path).unwrap();let edited=orig.replace("*/pub","*/\npub").replace(",\n];","\n];");assert_eq!(orig.len(),edited.len());std::fs::write(path,edited).unwrap();}
  let budget=Arc::new(Budget::new(100_000_000));
  let rt=Runtime::open_managed("w",ROOT,budget.clone(),&cache,3<<30).unwrap();
