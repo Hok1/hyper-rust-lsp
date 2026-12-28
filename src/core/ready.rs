@@ -100,6 +100,44 @@ impl RustProvider {
         let Some(scope) = h.host.prepare_candidates(session, &conn.spec, c)? else {
             return Ok(false);
         };
+        self.prepare_scope(h, session, c, scope)
+    }
+
+    /// Bind a clean Core membership proof to this session's newer draft revision.
+    /// Rebuild Rust topology and cfg uncertainty before using the new scope.
+    /// False leaves full resolution enabled. Discard stale or denied bindings.
+    pub fn rebind_candidates(
+        &self,
+        h: &Handle,
+        session: &str,
+        previous: &CandidateScope,
+        c: &Cancellation,
+    ) -> Result<bool> {
+        if !self.owns(h) {
+            return Err(Error::Denied);
+        }
+        self.scope.lock().map_err(|_| Error::Unavailable)?.take();
+        let result = h
+            .host
+            .rebind_candidates(session, previous, c)
+            .and_then(|next| match next {
+                Some(scope) => self.prepare_scope(h, session, c, scope),
+                None => Ok(false),
+            });
+        match result {
+            Err(Error::BudgetExceeded) => Ok(false),
+            other => other,
+        }
+    }
+
+    fn prepare_scope(
+        &self,
+        h: &Handle,
+        session: &str,
+        c: &Cancellation,
+        scope: CandidateScope,
+    ) -> Result<bool> {
+        let conn = self.shared.as_ref().ok_or(Error::Invalid)?;
         let r = Request {
             contract: "H1".into(),
             request_id: "calibrate".into(),

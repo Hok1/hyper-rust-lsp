@@ -1,6 +1,6 @@
 # Rust 共享文件事实 · Windows x64 v0.1.5
 
-基于 Rust v0.1.0 f72191734a039e792916dda49492cf7e59f79dcf。Cargo.toml、Cargo.lock、docs/CORE_REVISION 固定 Core e8bd8706c55b48cf10d7a20ae512cb5366377f8f。默认不启用 SQLite。
+基于 Rust v0.1.0 f72191734a039e792916dda49492cf7e59f79dcf。Cargo.toml、Cargo.lock、docs/CORE_REVISION 固定 Core e77194a6209502e9741ba494b35a529b4e1901f2。默认不启用 SQLite。
 
 ## 复现
 
@@ -101,5 +101,7 @@ Windows sqlite 宿主先把完整授权的已保存源码用 SharedRust::analysi
 2. 调用 bind_with_files 后，在前台查询之外显式执行 provider.prepare_candidates(&handle, session_id, &cancel)。校准独立计时，验证全部授权路径和外部模块图。返回 false 表示继续完整求解。Stale 时丢弃旧绑定，重新同步。不可在每次查询时临时重建绑定或重复校准。
 3. 仅当前绑定的定义、基于定义的 Hover 和参数签名以及编辑补全使用投影。保留图节点、不能证明模块局部的声明、显式挂载和 Core 无条件文件。按调用位置跟踪别名、通配来源和成员所属模块，直到不再出现新文件。在候选上执行原解析和消歧，再验证绑定。候选键不等于完整结果或访问权限。
 4. 相同长度替换、保存、关闭、监听断连或溢出、换根、重新授权、外部数据库写入后不得复用旧证明。需要绑定新代次再校准。引用、实现、项目诊断、符号和 Hosted 关系仍走各自完整路径，不能从局部定义证明推导全局完整性。
+
+仅草稿变化时，宿主可保留无草稿时 handle.host.prepare_candidates(session_id, rust.analysis(), &cancel) 取得的 Core 成员证明。每次 revision 前进后用同一会话和可信清单重新 bind_with_files，在新 Provider 上调用 provider.rebind_candidates(&handle, session_id, &proof, &cancel)。Rust 会重新验证当前模块图与 cfg，纳入全部草稿。返回 false 时继续用新绑定完整求解。过期、取消或拒绝访问时丢弃结果，不能沿用旧句柄或旧语义。此路径仍需遍历清单核对模块拓扑。
 
 定向回归使用 cargo test --locked --offline --features sqlite --test manifest -- --exact prepared_scope_excludes_unrelated_siblings --nocapture。
