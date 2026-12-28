@@ -1314,7 +1314,9 @@ fn prepared_scope_excludes_unrelated_siblings() {
                 hb.host.rebind_candidates("b", &witness, &c),
                 Err(Error::Denied)
             ));
-            let ready = candidate.prepare_candidates(&ch, "edits", &c).unwrap();
+            let ready = candidate
+                .rebind_candidates(&ch, "edits", &witness, &c)
+                .unwrap();
             let got = collect(&candidate, &ch, &ask, &c);
             let t = std::mem::take(&mut *host.trace.lock().unwrap());
             println!(
