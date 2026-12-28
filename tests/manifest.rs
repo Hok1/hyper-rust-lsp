@@ -586,3 +586,62 @@ fn manifest_definitions_do_not_consume_other_files_reference_pages() {
     #[cfg(windows)]
     assert_eq!(rust.parses(), 3);
 }
+
+#[test]
+fn joint_read_releases_each_sibling_before_loading_the_next() {
+    use std::sync::{Mutex, Weak};
+    struct Transient(Inventory, Mutex<Option<Weak<str>>>);
+    impl WorkspaceFiles for Transient {
+        fn visit(&self, c: &Cancellation, f: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+            self.0.visit(c, f)
+        }
+        fn read(&self, uri: &str) -> Result<Arc<str>> {
+            let content = self.0.read(uri)?;
+            if !uri.contains("/src/part") {
+                return Ok(content);
+            }
+            let mut last = self.1.lock().unwrap();
+            if last.as_ref().and_then(Weak::upgrade).is_some() {
+                return Err(Error::Conflict);
+            }
+            let fresh: Arc<str> = content.as_ref().into();
+            *last = Some(Arc::downgrade(&fresh));
+            Ok(fresh)
+        }
+    }
+    let mut files = BTreeMap::new();
+    files.insert(
+        format!("{ROOT}Cargo.toml"),
+        Arc::from("[package]\nname='example'"),
+    );
+    let mut lib = String::new();
+    for i in 0..20 {
+        lib.push_str(&format!("pub mod part{i};\n"));
+        let text = format!("//{}\r\n/*🦀汉*/pub fn leaf{i}(){{}}", "a".repeat(1000));
+        files.insert(format!("{ROOT}src/part{i}.rs"), Arc::from(text));
+    }
+    lib.push_str("fn call(){part19::leaf19();}");
+    let uri = format!("{ROOT}src/lib.rs");
+    files.insert(uri.clone(), Arc::from(lib));
+    let budget = Arc::new(Budget::new(8 << 20));
+    let rt = Runtime::new("w", ROOT, budget.clone()).unwrap();
+    let rust = SharedRust::install(&rt, ROOT, "example", 1 << 20).unwrap();
+    let s = rt.session("a").unwrap();
+    let files = Arc::new(Transient(Inventory(files), Mutex::new(None)));
+    let (p, h) = rust.bind_with_files(s, files, 4096).unwrap();
+    let q:Request=serde_json::from_value(serde_json::json!({"contract":"H1","workspaceId":"w","requestId":"definition","sessionId":"a","revision":h.revision(),"operation":"definition","document":{"uri":uri,"version":1},"position":{"line":20,"character":20}})).unwrap();
+    let result = collect(&p, &h, &q, &Cancellation::default());
+    let hit = result.direct(&q).unwrap();
+    assert_eq!(hit.uri, format!("{ROOT}src/part19.rs"));
+    assert_eq!(
+        hit.range.start,
+        Position {
+            line: 1,
+            character: 14
+        }
+    );
+    assert_eq!(hit.range.end.character, 20);
+    assert_eq!(rust.parses(), 21);
+    drop((p, h));
+    assert_eq!(budget.in_use(), 0);
+}
