@@ -652,6 +652,7 @@ fn uncalibrated_manifest_measures_source_scope_separately_from_fact_hits() {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     #[derive(Default)]
     struct Meter {
+        unordered: bool,
         visits: AtomicUsize,
         entries: AtomicUsize,
         reads: AtomicUsize,
@@ -667,12 +668,17 @@ fn uncalibrated_manifest_measures_source_scope_separately_from_fact_hits() {
                     (0..210).flat_map(|i| [format!("src/m{i}.rs"), format!("src/unlinked{i}.rs")]),
                 )
                 .collect();
-            entries.sort_unstable();
+            if !self.unordered {
+                entries.sort_unstable();
+            }
             for name in entries {
                 if c.cancelled() {
                     return Err(Error::Cancelled);
                 }
                 self.entries.fetch_add(1, Relaxed);
+                if self.unordered {
+                    println!("unordered visit {name}");
+                }
                 f(&format!("{ROOT}{name}"))?;
             }
             Ok(())
@@ -705,10 +711,33 @@ fn uncalibrated_manifest_measures_source_scope_separately_from_fact_hits() {
         let budget = Arc::new(Budget::new(100_000_000));
         let rt = Runtime::open_cached("w", ROOT, budget.clone(), &dir, 64_000_000).unwrap();
         let rust = SharedRust::install(&rt, ROOT, "large", 2_000_000).unwrap();
+        let session = rt.session("a").unwrap();
         let (p, h) = rust
-            .bind_with_files(rt.session("a").unwrap(), files.clone(), 20_000_000)
+            .bind_with_files(session.clone(), files.clone(), 20_000_000)
             .unwrap();
         let q:Request=serde_json::from_value(serde_json::json!({"contract":"H1","workspaceId":"w","requestId":"tail","sessionId":"a","revision":h.revision(),"operation":"definition","document":{"uri":format!("{ROOT}src/lib.rs"),"version":1},"position":{"line":210,"character":19}})).unwrap();
+        if mode == "cold" {
+            let invalid = Arc::new(Meter {
+                unordered: true,
+                ..Meter::default()
+            });
+            let (bad, bh) = rust
+                .bind_with_files(session.clone(), invalid.clone(), 20_000_000)
+                .unwrap();
+            let bq = q.clone();
+            let r = collect(&bad, &bh, &bq, &Cancellation::default());
+            println!(
+                "unordered status={:?} complete={} rows={} entries={} reads={} bytes={}",
+                r.status,
+                r.complete,
+                r.items.len(),
+                invalid.entries.load(Relaxed),
+                invalid.reads.load(Relaxed),
+                invalid.bytes.load(Relaxed)
+            );
+            assert!(!r.complete && r.items.is_empty() && r.direct(&bq).is_none());
+            assert_eq!(rust.parses(), 0);
+        }
         for round in 0..2 {
             let c = Cancellation::default();
             let before = rt.cache_stats().unwrap();
@@ -725,6 +754,12 @@ fn uncalibrated_manifest_measures_source_scope_separately_from_fact_hits() {
                 files.visits.swap(0, Relaxed),
                 files.entries.swap(0, Relaxed),
                 budget.peak()
+            );
+            println!(
+                "sorted status={:?} complete={} rows={}",
+                page.status,
+                page.complete,
+                page.items.len()
             );
             let d = page.direct(&q).unwrap();
             assert_eq!(d.uri, format!("{ROOT}src/m209.rs"));
@@ -753,8 +788,110 @@ fn uncalibrated_manifest_measures_source_scope_separately_from_fact_hits() {
             assert!(denied.items.is_empty() && !denied.complete);
             assert_eq!(files.reads.load(Relaxed), 0);
         }
-        drop((p, h, rust, rt));
+        drop((p, h, session, rust, rt));
         assert_eq!(budget.in_use(), 0);
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+// Compare actual paths against the known dependency graph, not a read-count cap.
+#[test]
+fn access_oracle_rejects_correct_full_scans_and_stale_zero_read_answers() {
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    };
+    #[derive(Default)]
+    struct Trace {
+        entries: usize,
+        reads: Vec<String>,
+        bytes: usize,
+    }
+    impl Trace {
+        fn ready_safe(&self, current: bool, delivered: bool, required: &Inventory) -> bool {
+            if !current {
+                return !delivered && self.reads.is_empty();
+            }
+            delivered
+                && self.entries <= required.0.len()
+                && self.reads.iter().all(|u| required.0.contains_key(u))
+        }
+    }
+    struct Watch {
+        files: Inventory,
+        valid: AtomicBool,
+        trace: Mutex<Trace>,
+    }
+    impl WorkspaceFiles for Watch {
+        fn current(&self) -> bool {
+            self.valid.load(Relaxed)
+        }
+        fn visit(&self, c: &Cancellation, f: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+            self.files.visit(c, &mut |u| {
+                self.trace.lock().unwrap().entries += 1;
+                f(u)
+            })
+        }
+        fn read(&self, u: &str) -> Result<Arc<str>> {
+            let value = self.files.read(u)?;
+            let mut t = self.trace.lock().unwrap();
+            t.reads.push(u.into());
+            t.bytes += value.len();
+            Ok(value)
+        }
+    }
+    let graph = inventory();
+    let mut sizes = vec![];
+    for count in [100, 10_000] {
+        let mut all = inventory();
+        for i in 0..count {
+            all.0.insert(
+                format!("{ROOT}unrelated/{i}.rs"),
+                "pub trait Render {}".into(),
+            );
+        }
+        let w = Arc::new(Watch {
+            files: all,
+            valid: AtomicBool::new(true),
+            trace: Mutex::default(),
+        });
+        let rt = Runtime::new("w", ROOT, Arc::new(Budget::new(32 << 20))).unwrap();
+        let rust = SharedRust::install(&rt, ROOT, "demo", 1 << 20).unwrap();
+        let (p, h) = rust
+            .bind_with_files(rt.session("a").unwrap(), w.clone(), 2 << 20)
+            .unwrap();
+        let q:Request=serde_json::from_value(serde_json::json!({"contract":"H1","workspaceId":"w","requestId":"alias","sessionId":"a","revision":h.revision(),"operation":"definition","document":{"uri":MAIN,"version":1},"position":{"line":2,"character":14}})).unwrap();
+        let c = Cancellation::default();
+        let hit = collect(&p, &h, &q, &c);
+        assert_eq!(hit.direct(&q).unwrap().uri, MODEL);
+        let actual = std::mem::take(&mut *w.trace.lock().unwrap());
+        println!(
+            "uncalibrated unrelated={count} entries={} reads={} bytes={} parses={} ready_safe={}",
+            actual.entries,
+            actual.reads.len(),
+            actual.bytes,
+            rust.parses(),
+            actual.ready_safe(true, true, &graph)
+        );
+        assert!(actual.reads.iter().all(|u| graph.0.contains_key(u)));
+        sizes.push((actual.bytes, rust.parses()));
+        // Inject a legal read of every source with the same correct result.
+        for path in w.files.0.keys() {
+            w.read(path).unwrap();
+        }
+        let scanned = std::mem::take(&mut *w.trace.lock().unwrap());
+        assert!(!scanned.ready_safe(true, hit.direct(&q).is_some(), &graph));
+        // Simulate a watcher gap and replay the previously valid answer with zero reads.
+        w.valid.store(false, Relaxed);
+        assert!(!Trace::default().ready_safe(false, hit.direct(&q).is_some(), &graph));
+        let stale = collect(&p, &h, &q, &c);
+        assert!(!stale.complete && stale.items.is_empty());
+        assert!(
+            w.trace
+                .lock()
+                .unwrap()
+                .ready_safe(false, stale.direct(&q).is_some(), &graph)
+        );
+    }
+    assert_eq!(sizes[0], sizes[1]);
 }
