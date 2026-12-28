@@ -453,7 +453,7 @@ impl LanguageProvider for RustProvider {
                 *state = None;
                 #[cfg(all(windows, feature = "sqlite"))]
                 {
-                    self.scope.lock().map_err(|_| Error::Unavailable)?.take();
+                    self.scope.lock().unwrap_or_else(|e| e.into_inner()).take();
                 }
             } else {
                 b.continuation = None;
