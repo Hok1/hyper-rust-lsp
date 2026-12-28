@@ -37,14 +37,56 @@ impl Index {
             .map(|(_, s)| s.as_ref())
     }
 
-    pub(super) fn release_source(&mut self, c: &Cancellation) -> Result<usize> {
+    pub(super) fn release_source(
+        &mut self,
+        c: &Cancellation,
+        reserve: impl FnOnce(usize) -> Result<()>,
+    ) -> Result<()> {
         let Some(source) = self.source.take() else {
-            return Ok(0);
+            return Ok(());
         };
+        let guards = self
+            .relations()
+            .guards
+            .values()
+            .flatten()
+            .map(|(_, g)| g.clone());
+        let fields = self
+            .defs
+            .iter()
+            .filter(|d| d.kind == Kind::Field)
+            .map(|d| d.start..d.end);
+        let ranges = guards.chain(fields);
+        let blocks = if source.is_ascii() {
+            0
+        } else {
+            source.len() / 64 + 1
+        };
+        let mut bytes = std::mem::size_of::<Released>()
+            + self.lines.capacity() * std::mem::size_of::<usize>()
+            + blocks * std::mem::size_of::<(usize, u64)>();
+        let mut count = 0;
+        for r in ranges.clone() {
+            if c.cancelled() {
+                return Err(Error::Cancelled);
+            }
+            if let Some(s) = source.get(r) {
+                bytes = bytes
+                    .checked_add(s.len() + std::mem::size_of::<(Range<usize>, Box<str>)>())
+                    .ok_or(Error::BudgetExceeded)?;
+                count += 1;
+            }
+        }
+        reserve(bytes)?;
         let mut data = Released::default();
-        if !source.is_ascii() {
+        data.snippets
+            .try_reserve_exact(count)
+            .map_err(|_| Error::BudgetExceeded)?;
+        if blocks != 0 {
             let bytes = source.as_bytes();
-            data.blocks.reserve_exact(bytes.len() / 64 + 1);
+            data.blocks
+                .try_reserve_exact(blocks)
+                .map_err(|_| Error::BudgetExceeded)?;
             let mut count = 0;
             for (i, chunk) in bytes.chunks(64).enumerate() {
                 if c.cancelled() {
@@ -67,32 +109,16 @@ impl Index {
                 data.blocks.push((count, 0));
             }
         }
-        let guards = self
-            .relations()
-            .guards
-            .values()
-            .flatten()
-            .map(|(_, g)| g.clone());
-        let fields = self
-            .defs
-            .iter()
-            .filter(|d| d.kind == Kind::Field)
-            .map(|d| d.start..d.end);
-        let mut bytes = data.blocks.capacity() * std::mem::size_of::<(usize, u64)>();
-        for r in guards.chain(fields) {
+        for r in ranges {
             if c.cancelled() {
                 return Err(Error::Cancelled);
             }
             if let Some(s) = source.get(r.clone()) {
-                bytes = bytes.checked_add(s.len()).ok_or(Error::BudgetExceeded)?;
                 data.snippets.push((r, s.into()));
             }
         }
-        bytes = bytes
-            .checked_add(data.snippets.capacity() * std::mem::size_of::<(Range<usize>, Box<str>)>())
-            .ok_or(Error::BudgetExceeded)?;
         self.released = Some(Box::new(data));
-        Ok(bytes + std::mem::size_of::<Released>())
+        Ok(())
     }
 }
 
@@ -111,7 +137,8 @@ mod tests {
             source: Some(text.as_str().into()),
             ..Index::default()
         };
-        part.release_source(&Cancellation::default()).unwrap();
+        part.release_source(&Cancellation::default(), |_| Ok(()))
+            .unwrap();
         let data = part.released.unwrap();
         let mut start = 0;
         for (i, ch) in text.char_indices() {
