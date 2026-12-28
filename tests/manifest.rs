@@ -895,3 +895,56 @@ fn access_oracle_rejects_correct_full_scans_and_stale_zero_read_answers() {
     }
     assert_eq!(sizes[0], sizes[1]);
 }
+
+#[test]
+fn epoch_gap_invalidates_the_old_binding_even_after_recalibration() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    struct Grant {
+        epoch: AtomicUsize,
+        reads: AtomicUsize,
+        files: Inventory,
+    }
+    impl WorkspaceFiles for Grant {
+        fn trusted_epoch(&self) -> Option<u64> {
+            let epoch = self.epoch.load(Relaxed);
+            (epoch != 0).then_some(epoch as u64)
+        }
+        fn visit(&self, c: &Cancellation, f: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+            self.files.visit(c, f)
+        }
+        fn read(&self, u: &str) -> Result<Arc<str>> {
+            self.reads.fetch_add(1, Relaxed);
+            self.files.read(u)
+        }
+    }
+    let rt = Runtime::new("w", ROOT, Arc::new(Budget::new(8 << 20))).unwrap();
+    let rust = SharedRust::install(&rt, ROOT, "demo", 1 << 20).unwrap();
+    let session = rt.session("a").unwrap();
+    let grant = Arc::new(Grant {
+        epoch: 1.into(),
+        reads: 0.into(),
+        files: inventory(),
+    });
+    let bind = || {
+        rust.bind_with_files(session.clone(), grant.clone(), 65536)
+            .unwrap()
+    };
+    let (p, h) = bind();
+    let q:Request=serde_json::from_value(serde_json::json!({"contract":"H1","workspaceId":"w","requestId":"epoch","sessionId":"a","revision":h.revision(),"operation":"definition","document":{"uri":MAIN,"version":1},"position":{"line":2,"character":14}})).unwrap();
+    let c = Cancellation::default();
+    assert_eq!(collect(&p, &h, &q, &c).direct(&q).unwrap().uri, MODEL);
+    let reads = grant.reads.load(Relaxed);
+    for epoch in [0, 2] {
+        grant.epoch.store(epoch, Relaxed);
+        let stale = collect(&p, &h, &q, &c);
+        assert_eq!(stale.status, Status::Stale);
+        assert!(stale.items.is_empty() && !stale.complete);
+        assert_eq!(grant.reads.load(Relaxed), reads);
+    }
+    let (fresh, new_handle) = bind();
+    assert_eq!(new_handle.revision(), q.revision);
+    assert_eq!(
+        collect(&fresh, &new_handle, &q, &c).direct(&q).unwrap().uri,
+        MODEL
+    );
+}
