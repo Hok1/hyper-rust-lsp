@@ -1,6 +1,7 @@
 from pathlib import Path
 import shutil
 shutil.copytree('upstream/src','target/probe-sdk/src')
+shutil.copytree('upstream/docs','target/probe-sdk/docs')
 shutil.copyfile('upstream/Cargo.toml','target/probe-sdk/Cargo.toml')
 pin='6b9d646ab812585ccf73ab273484b62bfbf13b39'
 def edit(file,key,value):
