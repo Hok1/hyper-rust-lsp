@@ -1102,7 +1102,18 @@ fn ready_scope_red() {
         );
         let mut refs = q.clone();
         refs.operation = Operation::References;
+        refs.include_declaration = Some(false);
+        refs.limit = Some(200);
         let answer = collect(&p, &h, &refs, &c);
+        println!(
+            "reference control {pass} {:?} {:?}",
+            answer.status,
+            answer
+                .items
+                .iter()
+                .map(|v| (&v.uri, v.range.start.line))
+                .collect::<Vec<_>>()
+        );
         assert!(
             answer
                 .items
