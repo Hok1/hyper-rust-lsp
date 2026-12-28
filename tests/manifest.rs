@@ -1247,6 +1247,14 @@ fn prepared_scope_excludes_unrelated_siblings() {
             MODEL
         );
         if pass == "reopen" {
+            assert!(fresh.prepare_candidates(&new_h,"a",&c).unwrap());
+            let db=dir.join("index-v1.sqlite");
+            assert!(db.is_file());
+            let code="import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('CREATE TABLE other_writer(i INTEGER)'); c.commit(); c.close()";
+            assert!(std::process::Command::new("python").arg("-c").arg(code).arg(db).status().unwrap().success());
+            let reject=collect(&fresh,&new_h,&q,&c);
+            println!("external status={:?} complete={} rows={}",reject.status,reject.complete,reject.items.len());
+            assert_eq!(reject.status,Status::Stale);assert!(reject.items.is_empty()&&!reject.complete);
             host.epoch.store(3, SeqCst);
             let (missing, mh) = bind(session.clone());
             missing.prepare_candidates(&mh, "a", &c).unwrap();
