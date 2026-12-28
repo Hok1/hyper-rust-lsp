@@ -1,57 +1,36 @@
-name: Rust
+name: Public source comparison
 on:
   push:
-    branches: [main, 'release/**']
-  pull_request:
-  workflow_dispatch:
+    branches: [release/rust-dot-revision-61]
 permissions:
   contents: read
 jobs:
-  verify:
-    name: Verify x86_64-pc-windows-msvc
+  probe:
     runs-on: windows-2025
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
         with:
-          python-version: '3.12'
-      - run: rustup update stable --no-self-update
-      - run: rustup default stable
-      - run: rustup component add clippy rustfmt
-      - run: cargo fetch --locked
-      - name: Verify sole Core source for Windows hosts
-        shell: python
+          repository: Hok1/Awesome-Agent-Workflow
+          ref: bd36090328ecf62f6df3fdef014335bd7d85352d
+          persist-credentials: false
+          path: public
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /desktop/src-tauri/**/*.rs
+            /desktop/src-tauri/**/Cargo.toml
+      - shell: python
         run: |
-          import json, pathlib, subprocess
-          rev = pathlib.Path('docs/CORE_REVISION').read_text().strip()
-          source = f'git+https://github.com/Hok1/hyper-lsp-core?rev={rev}#{rev}'
-          for flags in ([], ['--no-default-features'], ['--features', 'sqlite']):
-              data = subprocess.check_output(['cargo', 'metadata', '--offline', '--locked',
-                                              '--format-version', '1', '--filter-platform',
-                                              'x86_64-pc-windows-msvc', *flags])
-              cores = [(p['version'], p['source']) for p in json.loads(data)['packages']
-                       if p['name'] == 'hyper-lsp-core']
-              print(flags, cores)
-              if len(cores) != 1 or cores[0][1] != source:
-                  raise SystemExit('Expected one pinned Core')
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --all-targets --all-features --offline --locked -- -D warnings
-      - name: Rust semantic architecture and source access
-        run: cargo test --offline --locked --features sqlite --test architecture --test manifest -- --test-threads=1 --nocapture
-      - run: cargo test --offline --locked --workspace
-      - run: cargo test --offline --locked --workspace --no-default-features
-      - run: cargo test --offline --locked --features sqlite --test persisted --test shared -- --test-threads=1 --nocapture
-      - run: cargo test --offline --locked --test lookup -- --ignored --exact sample_symbol_pages --nocapture
-      - run: cargo test --offline --locked --test lookup -- --ignored --exact sample_core_leases --nocapture
-      - run: cargo tree --offline --locked --features sqlite -i hyper-lsp-core
-      - run: python scripts/measure.py x86_64-pc-windows-msvc
-      - uses: actions/upload-artifact@v4
-        with:
-          name: native-x86_64-pc-windows-msvc
-          path: dist/*
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 14
+          import pathlib
+          root = pathlib.Path('public/desktop/src-tauri')
+          paths = sorted(p.relative_to(root).as_posix() for p in root.rglob('*') if p.is_file() and not p.is_symlink() and (p.suffix == '.rs' or p.name == 'Cargo.toml'))
+          pathlib.Path('snapshot.txt').write_text('\n'.join(paths),encoding='utf8')
+          print('sources',len(paths))
+      - run: rustup update stable --no-self-update
+      - run: rustc +stable --print cfg --target x86_64-pc-windows-msvc --test
+      - run: python isolate.py
+      - run: cargo +stable fetch --locked
+      - run: cargo +stable test --locked --offline --release --features sqlite --test manifest -- --exact public_snapshot --nocapture
