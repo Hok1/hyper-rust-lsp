@@ -123,7 +123,7 @@ assert_eq!(collect(&p,&h,&q,&c).direct(&q).unwrap().range.start.line,40);
 files.4.store(0,Relaxed);
 assert_eq!(collect(&p,&h,&q,&c).status,Status::Stale);
 files.4.store(2,Relaxed);
-assert_eq!(collect(&p,&h,&q,&c).status,Status::Stale);
+assert_eq!(collect(&p,&h,&q,&c).status,Status::Stale);drop((p,h));
 let (p,h)=rust.bind_with_files(second,files.clone(),16_000_000).unwrap();q.revision=h.revision();
 assert_eq!(collect(&p,&h,&q,&c).direct(&q).unwrap().range.start.line,40);
  let cancel=Cancellation::default();cancel.cancel();
@@ -171,9 +171,9 @@ fn dense_graph(){
  let rt=Runtime::open_managed("w",ROOT,budget.clone(),&cache,3<<30).unwrap();
  let rust=SharedRust::install(&rt,ROOT,"dense",2_000_000).unwrap();
  let s=rt.session("a").unwrap();
- let (p,h)=rust.bind_with_files(s.clone(),files.clone(),20_000_000).unwrap();
+
  let c=Cancellation::default();
- let mut q:Request=serde_json::from_value(serde_json::json!({"contract":"H1","workspaceId":"w","requestId":"definition","sessionId":"a","revision":h.revision(),"operation":"definition","document":{"uri":uri,"version":1},"position":{"line":211,"character":25}})).unwrap();
+ let mut q:Request=serde_json::from_value(serde_json::json!({"contract":"H1","workspaceId":"w","requestId":"definition","sessionId":"a","revision":s.revision(),"operation":"definition","document":{"uri":uri,"version":1},"position":{"line":211,"character":25}})).unwrap();
  let expected=if mode=="edit"{1503}else{1502};
  if mode=="cold"{
 let all:Vec<_>=files.0.keys().filter(|k|k.ends_with(".rs")).map(String::as_str).collect();let start=Instant::now();
