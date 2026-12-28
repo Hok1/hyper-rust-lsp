@@ -1,7 +1,7 @@
 # Test-only fresh caches under the Actions runner target. Never use an end-user database.
 import sqlite3,sys,pathlib
 folder=pathlib.Path(sys.argv[1]).resolve()
-assert folder.parent==pathlib.Path("target").resolve() and not (folder/".shared-writer.lock").exists()
+assert folder.parent==pathlib.Path("target").resolve() and (folder/".shared-writer.lock").stat().st_size==1
 db=folder/"index-v1.sqlite"
 assert db.is_file()
 rowid=int(sys.argv[2])%2
@@ -19,3 +19,4 @@ c.commit()
 c.execute('VACUUM')
 c.close()
 print('layout',sys.argv[2],rowid,db.stat().st_size)
+
