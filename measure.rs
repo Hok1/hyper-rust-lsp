@@ -11,7 +11,9 @@ fn public_snapshot(){
 fn confirmed_digest(&self,u:&str)->Result<Option<[u8;32]>>{Ok(Some(digest(self.0.0[u].as_bytes())?))}
  fn trusted_epoch(&self)->Option<u64>{let e=self.4.load(Relaxed);(e>0).then_some(e as u64)}
     fn visit(&self,c:&Cancellation,f:&mut dyn FnMut(&str)->Result<()>)->Result<()> {self.0.visit(c,&mut |u|{self.2.fetch_add(1,Relaxed);f(u)})}
-    fn read(&self,u:&str)->Result<Arc<str>> {self.1.fetch_add(1,Relaxed);let t=self.0.read(u)?;self.3.fetch_add(t.len(),Relaxed);Ok(t)}
+    fn read(&self,u:&str)->Result<Arc<str>> {self.1.fetch_add(1,Relaxed);if !self.0.0.contains_key(u){return Err(Error::Denied);}
+ let path=u.strip_prefix(ROOT).ok_or(Error::Denied)?;
+ let t:Arc<str>=std::fs::read_to_string(format!("public/desktop/src-tauri/{path}")).unwrap().into();self.3.fetch_add(t.len(),Relaxed);Ok(t)}
  }
  let mut map=BTreeMap::new();
  for path in std::fs::read_to_string("snapshot.txt").unwrap().lines(){
