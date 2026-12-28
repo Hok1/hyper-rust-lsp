@@ -39,7 +39,8 @@ fn public_snapshot(){
  let before=rt.cache_stats().unwrap();
  let mut bytes=0;
  let batch=group.iter().map(|&u|{
- let body=files.read(u).unwrap();
+ let path=u.strip_prefix(ROOT).unwrap();
+ let body:Arc<str>=std::fs::read_to_string(format!("public/desktop/src-tauri/{path}")).unwrap().into();
  bytes+=body.len();Change::Saved{uri:u.into(),text:body}
  }).collect::<Vec<_>>();
  let charge=budget.reserve(bytes).unwrap();
