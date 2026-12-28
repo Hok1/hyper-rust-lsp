@@ -246,6 +246,7 @@ impl RustProvider {
         if !document_seen {
             return Err(Error::Missing);
         }
+        let probe=std::time::Instant::now();let read_us=std::sync::atomic::AtomicU64::new(0);
         if let Some(connection) = &self.shared {
             let features = &b.engine.features;
             let read = |file: &str, configured: bool, module: &str| {
@@ -262,7 +263,7 @@ impl RustProvider {
                     return Ok(None);
                 }
                 // Only request a projection the live Cargo context can consume.
-                let analyzed =
+                let read_at=std::time::Instant::now();let analyzed =
                     if manifest && configured == shared::library_projection(file, features) {
                         Some(h.read_with_facts(&r.session_id, &connection.spec, uri, c)?)
                     } else {
@@ -284,7 +285,7 @@ impl RustProvider {
                 if snap.revision != r.revision {
                     return Err(Error::Stale);
                 }
-                let caller = requested.as_ref().is_some_and(|(name, _)| name == file);
+                read_us.fetch_add(read_at.elapsed().as_micros() as u64,std::sync::atomic::Ordering::Relaxed);let caller = requested.as_ref().is_some_and(|(name, _)| name == file);
                 // Joint reads hold the source lease until this leaf is bound.
                 // Plain reads need an explicit temporary reservation.
                 let temporary = if caller {
@@ -345,7 +346,7 @@ impl RustProvider {
         } else {
             b.engine.bind_snapshot(files, r.revision);
         }
-        let response = query(&b.engine);
+        let built=probe.elapsed();let response = query(&b.engine);if completion.is_some(){println!("stages build={} read={} complete={}",built.as_micros(),read_us.load(std::sync::atomic::Ordering::Relaxed),(probe.elapsed()-built).as_micros());}
         if self.shared.is_some() {
             b.engine.clear_shared();
         }
