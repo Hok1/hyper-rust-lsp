@@ -661,12 +661,14 @@ fn uncalibrated_manifest_measures_source_scope_separately_from_fact_hits() {
     impl WorkspaceFiles for Meter {
         fn visit(&self, c: &Cancellation, f: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
             self.visits.fetch_add(1, Relaxed);
-            for name in ["Cargo.toml".to_string(), "src/lib.rs".to_string()]
+            let mut entries: Vec<_> = ["Cargo.toml".to_string(), "src/lib.rs".to_string()]
                 .into_iter()
                 .chain(
                     (0..210).flat_map(|i| [format!("src/m{i}.rs"), format!("src/unlinked{i}.rs")]),
                 )
-            {
+                .collect();
+            entries.sort_unstable();
+            for name in entries {
                 if c.cancelled() {
                     return Err(Error::Cancelled);
                 }
