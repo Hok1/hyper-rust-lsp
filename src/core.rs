@@ -252,9 +252,8 @@ impl RustProvider {
                 if let Some(set) = plan.skeleton
                     && !set.contains(uri)
                 {
-                    // Omitted terminals must have an ordinary Rust module name.
+                    // Nonstandard #[path] mounts are selected explicitly by the parent.
                     if !module.contains("::")
-                        || module.rsplit("::").next() != crate::terminal_name(file)
                         || configured != shared::library_projection(file, features)
                     {
                         return Err(Error::Conflict);

@@ -421,6 +421,7 @@ impl Connection {
                 } else {
                     *path = crate::join(dir, path);
                     if input.projected && !files.contains_key(path) {
+                        part.mounts.push(path.clone());
                         return false;
                     }
                     *dir = path.rsplit_once('/').map_or("", |p| p.0).into();

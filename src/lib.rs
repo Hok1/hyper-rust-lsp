@@ -157,6 +157,8 @@ struct Index {
     source: Option<Arc<str>>,
     #[serde(skip)]
     released: Option<Box<released::Released>>,
+    #[serde(skip)]
+    mounts: Vec<String>,
     filename: Arc<str>,
     module: String,
     #[serde(skip)]
@@ -208,6 +210,7 @@ fn join(base: &str, name: &str) -> String {
     parts.join("/")
 }
 type Files = Map<String, std::sync::Arc<str>>;
+#[cfg(all(windows, feature = "sqlite"))]
 fn terminal_name(file: &str) -> Option<&str> {
     let name = file.strip_suffix(".rs")?;
     let name = name.strip_suffix("/mod").unwrap_or(name);

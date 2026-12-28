@@ -970,6 +970,9 @@ fn prepared_scope_excludes_unrelated_siblings() {
     }
     impl WorkspaceFiles for Host {
         fn confirmed_digest(&self, u: &str) -> Result<Option<[u8; 32]>> {
+            if self.epoch.load(SeqCst) == 3 && u.ends_with("noise7.rs") {
+                return Ok(None);
+            }
             Ok(Some(digest(self.inventory.0[u].as_bytes())?))
         }
         fn trusted_epoch(&self) -> Option<u64> {
@@ -1041,7 +1044,7 @@ fn prepared_scope_excludes_unrelated_siblings() {
         );
     }
     decl.push_str(&all.0[&lib]);
-    all.0.insert(lib, decl.into());
+    all.0.insert(lib.clone(), decl.into());
     let host = Arc::new(Host {
         epoch: 1.into(),
         inventory: all,
@@ -1157,11 +1160,20 @@ fn prepared_scope_excludes_unrelated_siblings() {
                 .map(|v| (&v.uri, v.range.start.line))
                 .collect::<Vec<_>>()
         );
-        assert!(
+        assert!(answer.complete);
+        assert_eq!(
             answer
                 .items
                 .iter()
-                .any(|it| it.uri == MAIN && it.range.start.line == 2)
+                .map(|it| (it.uri.as_str(), it.range.start.line))
+                .collect::<Vec<_>>(),
+            [
+                (lib.as_str(), 9),
+                (MAIN, 0),
+                (MAIN, 2),
+                (MAIN, 3),
+                (MAIN, 5)
+            ]
         );
         println!(
             "references {pass} status={:?} complete={} rows={}",
@@ -1169,6 +1181,56 @@ fn prepared_scope_excludes_unrelated_siblings() {
             answer.complete,
             answer.items.len()
         );
+        // The unprepared provider is the full semantic oracle. A re-export
+        // can change the selected terminal without changing the spelling at the use.
+        let control = rt.session("control").unwrap();
+        for (n, statement) in [
+            "pub use noise7::Render;",
+            "pub use noise6::*;",
+            "pub use model::Render; pub use noise7::Render;",
+            "pub use model::Render; #[cfg(feature=\"other\")] pub use noise7::Render;",
+            "mod absent; pub use model::Render;",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let original = &host.inventory.0[&lib];
+            let source = original.replace("pub use model::Render;", statement);
+            assert_ne!(source, original.as_ref());
+            rt.apply(&[Change::Edit {
+                session: "control".into(),
+                document: Document {
+                    uri: lib.clone(),
+                    version: n as i64 + 2,
+                },
+                text: source.into(),
+            }])
+            .unwrap();
+            let (oracle, oh) = bind(control.clone());
+            let mut ask = q.clone();
+            ask.session_id = "control".into();
+            ask.revision = oh.revision();
+            let expected = collect(&oracle, &oh, &ask, &c);
+            let (candidate, ch) = bind(control.clone());
+            let prepared = candidate.prepare_candidates(&ch, "control", &c).unwrap();
+            if n == 4 {
+                assert!(!prepared);
+            } else {
+                assert!(prepared);
+            }
+            let got = collect(&candidate, &ch, &ask, &c);
+            assert_eq!(
+                serde_json::to_value(&got).unwrap(),
+                serde_json::to_value(&expected).unwrap(),
+                "{statement}"
+            );
+            if n == 0 {
+                assert!(got.direct(&ask).unwrap().uri.ends_with("noise7.rs"));
+            }
+            if n >= 2 {
+                assert!(got.direct(&ask).is_none());
+            }
+        }
         host.epoch.store(0, SeqCst);
         *host.trace.lock().unwrap() = Trace::default();
         for epoch in [0, 2] {
@@ -1185,8 +1247,31 @@ fn prepared_scope_excludes_unrelated_siblings() {
             MODEL
         );
         if pass == "reopen" {
+            host.epoch.store(3, SeqCst);
+            let (missing, mh) = bind(session.clone());
+            missing.prepare_candidates(&mh, "a", &c).unwrap();
+            *host.trace.lock().unwrap() = Trace::default();
+            let cancel = Cancellation::default();
+            cancel.cancel();
+            assert_eq!(
+                collect(&missing, &mh, &q, &cancel).status,
+                Status::Cancelled
+            );
+            assert!(host.trace.lock().unwrap().reads.is_empty());
+            assert_eq!(
+                collect(&missing, &mh, &q, &c).direct(&q).unwrap().uri,
+                MODEL
+            );
+            assert!(
+                host.trace
+                    .lock()
+                    .unwrap()
+                    .reads
+                    .iter()
+                    .any(|u| u.ends_with("noise7.rs"))
+            );
             rt.revoke();
-            let r = collect(&fresh, &new_h, &q, &c);
+            let r = collect(&missing, &mh, &q, &c);
             assert!(!r.complete && r.items.is_empty());
         }
         println!("fences {pass} ok");

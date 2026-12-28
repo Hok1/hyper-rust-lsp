@@ -110,7 +110,7 @@ impl RustProvider {
         selector.select(&[GRAPH.into()], &mut graph, &mut leases)?;
         // Check the complete Cargo topology against all authorized names once.
         // A terminal absent from the graph set has a valid, module-local projection.
-        // Reject ambiguous layouts, missing children and noncanonical module mounts.
+        // Reject ambiguous layouts, missing children and incompatible Cargo targets.
         let checked = self.with_plan(
             h,
             &r,
@@ -214,6 +214,15 @@ impl RustProvider {
                             }
                             for d in part.defs.iter().filter(|d| (d.start..d.end).contains(&at)) {
                                 index.resolve_observing(d.path.clone(), &mut need);
+                            }
+                        }
+                    }
+                    // Explicit #[path] children need not share their Rust module name.
+                    for part in index.parts.values() {
+                        for path in &part.mounts {
+                            let key = format!("source:{path}");
+                            if keys.insert(key.clone()) {
+                                added.push(key);
                             }
                         }
                     }
