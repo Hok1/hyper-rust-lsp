@@ -2,6 +2,20 @@
 use super::*;
 use crate::Index;
 use hyper_lsp_core::shared::{CandidateQuery, CandidateScope, FactWriter};
+pub(super) struct Prepared {
+    scope: CandidateScope,
+    pending: bool,
+}
+fn local(path: &str) -> bool {
+    // Relative owners are rebound below their declaring module. A qualified
+    // impl on crate:: or super:: can instead contribute to another module.
+    match path.split_once('|') {
+        None => path.starts_with("@::"),
+        Some((prefix, tail)) => {
+            prefix.starts_with('@') && !tail.split("::").any(|s| matches!(s, "crate" | "super"))
+        }
+    }
+}
 const GRAPH: &str = "rust:graph";
 
 pub(super) fn publish(file: &str, part: Option<&Index>, out: &mut FactWriter<'_>) -> Result<()> {
@@ -11,13 +25,15 @@ pub(super) fn publish(file: &str, part: Option<&Index>, out: &mut FactWriter<'_>
     let mut keys = vec![format!("source:{file}")];
     if let Some(i) = part
         && !i.incomplete
-        && !i.pending_modules
         && i.relations().children.is_empty()
-        && i.defs.iter().all(|d| d.path.starts_with("@::"))
+        && i.defs.iter().all(|d| local(&d.path))
         && !matches!(file.rsplit('/').next(), Some("main.rs" | "lib.rs"))
         && let Some(name) = crate::terminal_name(file)
     {
         keys.push(format!("module:{name}"));
+        if i.pending_modules {
+            keys.push("rust:pending".into());
+        }
     } else {
         keys.push(GRAPH.into());
     }
@@ -108,6 +124,20 @@ impl RustProvider {
         let mut graph = Paths::new();
         let mut leases = Vec::new();
         selector.select(&[GRAPH.into()], &mut graph, &mut leases)?;
+        // Preserve the aggregate cfg uncertainty of reachable skipped leaves,
+        // without keeping a list of them or reading their bodies on each lookup.
+        let mut pending = Paths::new();
+        selector.select(&["rust:pending".into()], &mut pending, &mut leases)?;
+        let mut conditional = Paths::new();
+        for uri in pending.difference(&graph) {
+            let relative = uri.strip_prefix(&self.root).ok_or(Error::Denied)?;
+            conditional.insert(
+                percent_encoding::percent_decode_str(relative)
+                    .decode_utf8()
+                    .map_err(|_| Error::Invalid)?
+                    .into_owned(),
+            );
+        }
         // Check the complete Cargo topology against all authorized names once.
         // A terminal absent from the graph set has a valid, module-local projection.
         // Reject ambiguous layouts, missing children and incompatible Cargo targets.
@@ -119,16 +149,25 @@ impl RustProvider {
             Plan {
                 selected: None,
                 skeleton: Some(&graph),
+                pending: false,
             },
-            |engine| !engine.index.incomplete,
+            |engine| {
+                (
+                    !engine.index.incomplete,
+                    conditional
+                        .iter()
+                        .any(|p| engine.index.parts.contains_key(p)),
+                )
+            },
         );
-        match checked {
-            Ok(false) | Err(Error::Conflict) => return Ok(false),
+        let pending = match checked {
+            Ok((false, _)) | Err(Error::Conflict) => return Ok(false),
             Err(e) => return Err(e),
-            Ok(true) => {}
-        }
+            Ok((true, pending)) => pending,
+        };
         selector.verify()?;
-        *self.scope.lock().map_err(|_| Error::Unavailable)? = Some(Arc::new(scope));
+        *self.scope.lock().map_err(|_| Error::Unavailable)? =
+            Some(Arc::new(Prepared { scope, pending }));
         Ok(true)
     }
 
@@ -138,7 +177,7 @@ impl RustProvider {
         r: &Request,
         c: &Cancellation,
         completion: Option<(&str, usize)>,
-        scope: &CandidateScope,
+        prepared: &Prepared,
         query: impl FnOnce(&Provider) -> T,
     ) -> Result<T> {
         if !self.owns(h) || h.workspace != r.workspace_id {
@@ -149,7 +188,7 @@ impl RustProvider {
             h,
             r,
             c,
-            scope,
+            scope: &prepared.scope,
             conn,
         };
         let doc = r.document.as_ref().ok_or(Error::Invalid)?;
@@ -176,6 +215,7 @@ impl RustProvider {
                 Plan {
                     selected: Some(&paths),
                     skeleton: None,
+                    pending: prepared.pending,
                 },
                 |engine| -> Result<Option<T>> {
                     let mut need = |path: &str| {
@@ -198,11 +238,22 @@ impl RustProvider {
                         && let Some(text) = part.source.as_deref()
                     {
                         if completion.is_some() {
-                            for (_, p) in part.refs.iter() {
-                                index.resolve_observing(p.to_owned(), &mut need);
+                            let pos = r.position.ok_or(Error::Invalid)?;
+                            let range =
+                                super::editor::word(text, pos).map_err(|_| Error::Invalid)?;
+                            let start = hyper_lsp_core::byte_offset(text, range.start)?;
+                            for (_, p) in part.refs.at(start) {
+                                if let Some((prefix, _)) = p.rsplit_once("::") {
+                                    index.resolve_observing(prefix.to_owned(), &mut need);
+                                }
                             }
-                            for usage in &part.fields.external {
+                            for usage in part.fields.external.iter().filter(|u| u.at == start) {
                                 if let Some(child) = text.get(usage.child.clone()) {
+                                    need(&format!("::{child}"));
+                                }
+                            }
+                            if part.incomplete {
+                                for child in &part.fields.children {
                                     need(&format!("::{child}"));
                                 }
                             }

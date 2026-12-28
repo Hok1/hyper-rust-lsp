@@ -16,11 +16,12 @@ type Paths = std::collections::BTreeSet<String>;
 struct Plan<'a> {
     selected: Option<&'a Paths>,
     skeleton: Option<&'a Paths>,
+    pending: bool,
 }
 pub use shared::SharedRust;
 pub struct RustProvider {
     #[cfg(all(windows, feature = "sqlite"))]
-    scope: Mutex<Option<Arc<hyper_lsp_core::shared::CandidateScope>>>,
+    scope: Mutex<Option<Arc<ready::Prepared>>>,
     shared: Option<shared::Connection>,
     host: Arc<dyn HostServices>,
     root: String,
@@ -308,7 +309,7 @@ impl RustProvider {
                     analyzed,
                 }))
             };
-            let index = connection.index(
+            let mut index = connection.index(
                 &r.session_id,
                 &files,
                 &b.engine.features,
@@ -316,6 +317,11 @@ impl RustProvider {
                 &read,
                 completion,
             )?;
+            if plan.pending {
+                Arc::get_mut(&mut index)
+                    .ok_or(Error::Conflict)?
+                    .pending_modules = true;
+            }
             // The requested file may be authorized but outside the crate.
             // Validate it without extracting facts for an unreachable source.
             if let Some((name, d)) = &requested

@@ -80,5 +80,5 @@ with unrelated branches added, require identical targets and record necessary pa
 Same-size writes, creates, deletes, renames, close, revoke, root changes and watcher
 loss/overflow must invalidate the affected proofs before reuse. Check isolated drafts,
 stale tickets, cancellation and honest Partial. A missing proof requires full safe
-resolution or an explicit incomplete answer. The current manifest API supplies no
+resolution or an explicit incomplete answer. An uncalibrated manifest supplies no
 continuous watch proof. The uncalibrated test cannot certify Ready or Desktop UI gates.
