@@ -948,3 +948,252 @@ fn epoch_gap_invalidates_the_old_binding_even_after_recalibration() {
         MODEL
     );
 }
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn prepared_scope_excludes_unrelated_siblings() {
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    };
+    #[derive(Default)]
+    struct Trace {
+        calls: usize,
+        entries: usize,
+        bytes: usize,
+        reads: Vec<String>,
+    }
+    struct Host {
+        epoch: AtomicUsize,
+        inventory: Inventory,
+        trace: Mutex<Trace>,
+    }
+    impl WorkspaceFiles for Host {
+        fn confirmed_digest(&self, u: &str) -> Result<Option<[u8; 32]>> {
+            Ok(Some(digest(self.inventory.0[u].as_bytes())?))
+        }
+        fn trusted_epoch(&self) -> Option<u64> {
+            let n = self.epoch.load(SeqCst);
+            (n != 0).then_some(n as u64)
+        }
+        fn visit(&self, c: &Cancellation, f: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+            self.trace.lock().unwrap().calls += 1;
+            self.inventory.visit(c, &mut |u| {
+                self.trace.lock().unwrap().entries += 1;
+                f(u)
+            })
+        }
+        fn read(&self, u: &str) -> Result<Arc<str>> {
+            let body = self.inventory.read(u)?;
+            let mut t = self.trace.lock().unwrap();
+            t.bytes += body.len();
+            t.reads.push(u.into());
+            Ok(body)
+        }
+    }
+
+    // Windows 10+ CNG pseudo-handle BCRYPT_SHA256_ALG_HANDLE. No provider
+    // initialization, subprocess, extra Cargo dependency or source buffering.
+    #[link(name = "bcrypt")]
+    unsafe extern "system" {
+        fn BCryptHash(
+            algorithm: *mut std::ffi::c_void,
+            secret: *const u8,
+            secret_len: u32,
+            input: *const u8,
+            input_len: u32,
+            output: *mut u8,
+            output_len: u32,
+        ) -> i32;
+    }
+    fn digest(input: &[u8]) -> Result<[u8; 32]> {
+        let mut out = [0; 32];
+        let len = input.len().try_into().map_err(|_| Error::BudgetExceeded)?;
+        // SAFETY: the documented pseudo-handle (0x41) has no lifetime to manage.
+        // The slices live for this synchronous call and the output is disjoint.
+        let status = unsafe {
+            BCryptHash(
+                0x41usize as *mut _,
+                std::ptr::null(),
+                0,
+                input.as_ptr(),
+                len,
+                out.as_mut_ptr(),
+                32,
+            )
+        };
+        if status < 0 {
+            return Err(Error::Unavailable);
+        }
+        Ok(out)
+    }
+
+    let dir = std::env::temp_dir().join(format!("rust-ready-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut all = inventory();
+    let lib = format!("{ROOT}api/src/lib.rs");
+    let mut decl = String::new();
+    for i in 0..8 {
+        decl.push_str(&format!("pub mod noise{i};\n"));
+        all.0.insert(
+            format!("{ROOT}api/src/noise{i}.rs"),
+            "pub struct Render;".into(),
+        );
+    }
+    decl.push_str(&all.0[&lib]);
+    all.0.insert(lib, decl.into());
+    let host = Arc::new(Host {
+        epoch: 1.into(),
+        inventory: all,
+        trace: Mutex::default(),
+    });
+    let c = Cancellation::default();
+    let mut failures = Vec::new();
+    for pass in ["seed", "reopen"] {
+        let budget = Arc::new(Budget::new(100_000_000));
+        let rt = Runtime::open_managed("w", ROOT, budget.clone(), &dir, 3 << 30).unwrap();
+        let rust = SharedRust::install(&rt, ROOT, "demo", 2_000_000).unwrap();
+        let session = rt.session("a").unwrap();
+        let uris: Vec<_> = host
+            .inventory
+            .0
+            .keys()
+            .filter(|u| u.ends_with(".rs"))
+            .map(String::as_str)
+            .collect();
+        let batch: Vec<_> = uris
+            .iter()
+            .map(|&u| Change::Saved {
+                uri: u.into(),
+                text: Arc::from(host.inventory.0[u].as_ref()),
+            })
+            .collect();
+        rt.apply(&batch).unwrap();
+        drop(batch);
+        let views = uris
+            .iter()
+            .map(|&u| session.view(rust.analysis(), u).unwrap())
+            .collect::<Vec<_>>();
+        drop(session.facts_batch(&views, &c).unwrap());
+        drop(views);
+        rt.release_saved(&session, session.revision(), &uris, &c)
+            .unwrap();
+        println!(
+            "calibration {pass} rows={} parses={}",
+            uris.len(),
+            rust.parses()
+        );
+        let bind = |s| rust.bind_with_files(s, host.clone(), 2_000_000).unwrap();
+        let (p, h) = bind(session.clone());
+        assert!(p.prepare_candidates(&h, "a", &c).unwrap());
+        let q:Request=serde_json::from_value(serde_json::json!({"contract":"H1","workspaceId":"w","requestId":"alias","sessionId":"a","revision":h.revision(),"operation":"definition","document":{"uri":MAIN,"version":1},"position":{"line":2,"character":14}})).unwrap();
+        for round in 0..2 {
+            *host.trace.lock().unwrap() = Trace::default();
+            let before = rust.parses();
+            let hits = rt.cache_stats().unwrap().hits;
+            let start = std::time::Instant::now();
+            let r = collect(&p, &h, &q, &c);
+            let t = std::mem::take(&mut *host.trace.lock().unwrap());
+            let d = r.direct(&q).expect("reexport must stay direct");
+            assert_eq!(d.uri, MODEL);
+            assert_eq!(d.range.start.line, 0);
+            let noise = t.reads.iter().filter(|u| u.contains("/noise")).count();
+            println!(
+                "provider {pass} {round} entries={} enumerations={} reads={} bytes={} unrelated={} sqlite_hits={} parses={} lease_peak={} us={} status={:?}",
+                t.entries,
+                t.calls,
+                t.reads.len(),
+                t.bytes,
+                noise,
+                rt.cache_stats().unwrap().hits - hits,
+                rust.parses() - before,
+                budget.peak(),
+                start.elapsed().as_micros(),
+                r.status
+            );
+            if t.calls != 0 || noise != 0 || rust.parses() != before {
+                failures.push((pass, round));
+            }
+        }
+        let b = rt.session("b").unwrap();
+        rt.apply(&[Change::Edit {
+            session: "b".into(),
+            document: Document {
+                uri: MODEL.into(),
+                version: 2,
+            },
+            text: "\npub trait Render {}".into(),
+        }])
+        .unwrap();
+        let (pb, hb) = bind(b.clone());
+        pb.prepare_candidates(&hb, "b", &c).unwrap();
+        let mut qb = q.clone();
+        qb.session_id = "b".into();
+        qb.revision = hb.revision();
+        assert_eq!(
+            collect(&pb, &hb, &qb, &c)
+                .direct(&qb)
+                .unwrap()
+                .range
+                .start
+                .line,
+            1
+        );
+        assert_eq!(
+            collect(&p, &h, &q, &c).direct(&q).unwrap().range.start.line,
+            0
+        );
+        let mut refs = q.clone();
+        refs.operation = Operation::References;
+        refs.include_declaration = Some(false);
+        refs.limit = Some(200);
+        let answer = collect(&p, &h, &refs, &c);
+        println!(
+            "reference control {pass} {:?} {:?}",
+            answer.status,
+            answer
+                .items
+                .iter()
+                .map(|v| (&v.uri, v.range.start.line))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            answer
+                .items
+                .iter()
+                .any(|it| it.uri == MAIN && it.range.start.line == 2)
+        );
+        println!(
+            "references {pass} status={:?} complete={} rows={}",
+            answer.status,
+            answer.complete,
+            answer.items.len()
+        );
+        host.epoch.store(0, SeqCst);
+        *host.trace.lock().unwrap() = Trace::default();
+        for epoch in [0, 2] {
+            host.epoch.store(epoch, SeqCst);
+            for r in [collect(&p, &h, &q, &c), collect(&pb, &hb, &qb, &c)] {
+                assert_eq!(r.status, Status::Stale);
+                assert!(r.items.is_empty() && !r.complete);
+            }
+        }
+        assert!(host.trace.lock().unwrap().reads.is_empty());
+        let (fresh, new_h) = bind(session.clone());
+        assert_eq!(
+            collect(&fresh, &new_h, &q, &c).direct(&q).unwrap().uri,
+            MODEL
+        );
+        if pass == "reopen" {
+            rt.revoke();
+            let r = collect(&fresh, &new_h, &q, &c);
+            assert!(!r.complete && r.items.is_empty());
+        }
+        println!("fences {pass} ok");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(
+        failures.is_empty(),
+        "preindexed and epoch-bound full path cannot claim Ready: {failures:?}"
+    );
+}

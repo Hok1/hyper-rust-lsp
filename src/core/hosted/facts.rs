@@ -275,6 +275,10 @@ pub(in crate::core) fn extract(
         // One Core lease, two independently decodable projections. Neither
         // navigation nor Hosted needs to allocate the other projection.
         let hosted = (!hosted_overflow).then_some(&packet);
+        #[cfg(all(windows, feature = "sqlite"))]
+        if out.wants_candidate_keys() {
+            crate::core::ready::publish(file, leaf.as_ref(), out).map_err(status)?;
+        }
         let mut count = Measure { len: 4, cancel: c };
         let failure = |_| {
             if c.cancelled() {

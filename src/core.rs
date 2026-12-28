@@ -8,9 +8,19 @@ use hyper_lsp_core::{
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
 
+#[cfg(all(windows, feature = "sqlite"))]
+mod ready;
 pub(crate) mod shared;
+type Paths = std::collections::BTreeSet<String>;
+#[derive(Clone, Copy, Default)]
+struct Plan<'a> {
+    selected: Option<&'a Paths>,
+    skeleton: Option<&'a Paths>,
+}
 pub use shared::SharedRust;
 pub struct RustProvider {
+    #[cfg(all(windows, feature = "sqlite"))]
+    scope: Mutex<Option<Arc<hyper_lsp_core::shared::CandidateScope>>>,
     shared: Option<shared::Connection>,
     host: Arc<dyn HostServices>,
     root: String,
@@ -70,6 +80,8 @@ pub fn create_provider_with_targets(
         return Err(Error::Invalid);
     }
     Ok(RustProvider {
+        #[cfg(all(windows, feature = "sqlite"))]
+        scope: Mutex::new(None),
         shared: None,
         host,
         root: root.into(),
@@ -119,6 +131,26 @@ impl RustProvider {
         r: &Request,
         c: &Cancellation,
         completion: Option<(&str, usize)>,
+        query: impl FnOnce(&Provider) -> T,
+    ) -> Result<T> {
+        #[cfg(all(windows, feature = "sqlite"))]
+        let scope = self.scope.lock().map_err(|_| Error::Unavailable)?.clone();
+        #[cfg(all(windows, feature = "sqlite"))]
+        if r.operation == Operation::Definition
+            && r.document.is_some()
+            && let Some(scope) = scope
+        {
+            return self.projected(h, r, c, completion, &scope, query);
+        }
+        self.with_plan(h, r, c, completion, Plan::default(), query)
+    }
+    fn with_plan<T>(
+        &self,
+        h: &Handle,
+        r: &Request,
+        c: &Cancellation,
+        completion: Option<(&str, usize)>,
+        plan: Plan<'_>,
         query: impl FnOnce(&Provider) -> T,
     ) -> Result<T> {
         if !self.owns(h) || h.workspace != r.workspace_id {
@@ -199,7 +231,11 @@ impl RustProvider {
             }
             Ok(())
         };
-        if manifest {
+        if let Some(set) = plan.selected {
+            for uri in set {
+                accept(uri)?;
+            }
+        } else if manifest {
             h.visit_files(&r.session_id, r.revision, c, &mut accept)?;
         } else {
             for uri in h.list() {
@@ -211,8 +247,20 @@ impl RustProvider {
         }
         if let Some(connection) = &self.shared {
             let features = &b.engine.features;
-            let read = |file: &str, configured: bool| {
+            let read = |file: &str, configured: bool, module: &str| {
                 let uri = deferred.get(file).ok_or(Error::Missing)?;
+                if let Some(set) = plan.skeleton
+                    && !set.contains(uri)
+                {
+                    // Omitted terminals must have an ordinary Rust module name.
+                    if !module.contains("::")
+                        || module.rsplit("::").next() != crate::terminal_name(file)
+                        || configured != shared::library_projection(file, features)
+                    {
+                        return Err(Error::Conflict);
+                    }
+                    return Ok(None);
+                }
                 // Only request a projection the live Cargo context can consume.
                 let analyzed =
                     if manifest && configured == shared::library_projection(file, features) {
@@ -247,7 +295,9 @@ impl RustProvider {
                 } else {
                     None
                 };
-                Ok(crate::LeafSource {
+                Ok(Some(crate::LeafSource {
+                    projected: plan.selected.is_some(),
+                    calibration: plan.skeleton.is_some(),
                     release: (!caller).then(|| live.clone()),
                     _temporary: temporary,
                     // Definitions (including editor lookups) only resolve uses at
@@ -257,7 +307,7 @@ impl RustProvider {
                         || requested.as_ref().is_none_or(|(name, _)| name == file),
                     text: snap.text.clone(),
                     analyzed,
-                })
+                }))
             };
             let index = connection.index(
                 &r.session_id,
@@ -401,6 +451,10 @@ impl LanguageProvider for RustProvider {
                     return;
                 }
                 *state = None;
+                #[cfg(all(windows, feature = "sqlite"))]
+                {
+                    self.scope.lock().map_err(|_| Error::Unavailable)?.take();
+                }
             } else {
                 b.continuation = None;
                 b.engine.bind_snapshot(Files::new(), h.revision());
