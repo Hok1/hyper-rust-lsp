@@ -157,6 +157,8 @@ struct Index {
     source: Option<Arc<str>>,
     #[serde(skip)]
     released: Option<Box<released::Released>>,
+    #[serde(skip)]
+    mounts: Vec<String>,
     filename: Arc<str>,
     module: String,
     #[serde(skip)]
@@ -208,14 +210,23 @@ fn join(base: &str, name: &str) -> String {
     parts.join("/")
 }
 type Files = Map<String, std::sync::Arc<str>>;
+#[cfg(all(windows, feature = "sqlite"))]
+fn terminal_name(file: &str) -> Option<&str> {
+    let name = file.strip_suffix(".rs")?;
+    let name = name.strip_suffix("/mod").unwrap_or(name);
+    name.rsplit('/').next()
+}
 struct LeafSource {
+    projected: bool,
+    calibration: bool,
     release: Option<Arc<core::LiveInputs>>,
     _temporary: Option<hyper_lsp_core::Lease>,
     bind_occurrences: bool,
     text: Arc<str>,
     analyzed: Option<hyper_lsp_core::shared::AnalyzedSnapshot>,
 }
-type SourceReader<'a> = dyn Fn(&str, bool) -> hyper_lsp_core::Result<LeafSource> + Sync + 'a;
+type SourceReader<'a> =
+    dyn Fn(&str, bool, &str) -> hyper_lsp_core::Result<Option<LeafSource>> + Sync + 'a;
 #[derive(Clone, Copy)]
 enum Reuse<'a> {
     Local(Option<&'a Index>),
@@ -494,10 +505,20 @@ impl Index {
                 if c.cancelled() {
                     return Err(hyper_lsp_core::Error::Cancelled);
                 }
-                let input = read(file, self.configured_target)?;
+                let Some(input) = read(file, self.configured_target, module)? else {
+                    // Calibration only. Keep duplicate/cycle detection without reading terminal text.
+                    self.parts.insert(file.into(), Arc::default());
+                    return Ok(());
+                };
                 let mut part = source
                     .leaf(self, files, (file, &input), module, base, (id, c))?
                     .unwrap_or_else(|| self.prepare(files, file, module, base, None, &input.text));
+                if input.calibration
+                    && let Some(caret) = part.dot.as_ref().map(|d| d.caret)
+                    && let Some(leaf) = Arc::get_mut(&mut part)
+                {
+                    leaf.activate_dot(caret, files);
+                }
                 if let Some((path, caret)) = completion
                     && path == file
                     && let Some(leaf) = Arc::get_mut(&mut part)
@@ -1084,6 +1105,13 @@ impl Index {
     // Guard expanding cycles by alias identity on the current DFS branch.
     // Comparing the resulting strings alone misses A -> A::B -> A::B::B.
     fn resolve_checked(&self, path: String) -> (BTreeSet<String>, bool) {
+        self.resolve_observing(path, |_| {})
+    }
+    fn resolve_observing(
+        &self,
+        path: String,
+        mut observe: impl FnMut(&str),
+    ) -> (BTreeSet<String>, bool) {
         enum Step<'a> {
             Path(String),
             Leave(&'a str),
@@ -1100,6 +1128,7 @@ impl Index {
                 }
                 Step::Path(path) => path,
             };
+            observe(&p);
             let mut prefix = p.as_str();
             loop {
                 if let Some((key, a)) = self.relations().aliases.get_key_value(prefix) {
@@ -1114,6 +1143,7 @@ impl Index {
                     todo.push(Step::Leave(key));
                     for v in a {
                         let next = format!("{v}{}", &p[prefix.len()..]);
+                        observe(&next);
                         // Apply privacy at a crate boundary, before following public re-exports.
                         if !v.contains("::") {
                             let mut candidate = next.as_str();

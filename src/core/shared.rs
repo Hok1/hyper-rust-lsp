@@ -84,9 +84,16 @@ impl SharedRust {
             provider: "rust".into(),
             version: 24,
             config: if target.is_some() {
-                serde_json::json!([workspace, root, library, target, "neutral-main-v1"])
+                serde_json::json!([
+                    workspace,
+                    root,
+                    library,
+                    target,
+                    "neutral-main-v1",
+                    "scope-v1"
+                ])
             } else {
-                serde_json::json!([workspace, root, library, target])
+                serde_json::json!([workspace, root, library, target, "scope-v1"])
             }
             .to_string(),
         };
@@ -405,6 +412,7 @@ impl Connection {
                     *path = match (files.contains_key(&flat), files.contains_key(&nested)) {
                         (true, false) => flat,
                         (false, true) => nested,
+                        (false, false) if input.projected => return false,
                         _ => {
                             part.incomplete = true;
                             return false;
@@ -412,6 +420,10 @@ impl Connection {
                     };
                 } else {
                     *path = crate::join(dir, path);
+                    if input.projected && !files.contains_key(path) {
+                        part.mounts.push(path.clone());
+                        return false;
+                    }
                     *dir = path.rsplit_once('/').map_or("", |p| p.0).into();
                 }
                 true

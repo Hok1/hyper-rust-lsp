@@ -290,7 +290,7 @@ fn explicit_bindings(signature: &str, arguments: &str) -> Option<String> {
     }
     Some(format!(" [{}]", bindings.join(", ")))
 }
-fn word(text: &str, pos: Position) -> Outcome<Range> {
+pub(super) fn word(text: &str, pos: Position) -> Outcome<Range> {
     let i = byte_offset(text, pos).map_err(|_| Status::Error)?;
     let separator = |ch: char| ch != '_' && !ch.is_alphanumeric();
     let start = text[..i].trim_end_matches(|ch| !separator(ch)).len();
