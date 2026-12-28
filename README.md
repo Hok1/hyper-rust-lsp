@@ -51,7 +51,9 @@ $q.document.uri = ([uri](Resolve-Path fixtures/pair/app/src/main.rs).Path).Absol
 
 Core 宿主调用 `hyper_rust_lsp::core::create_provider(host, root)`，传入 `Arc<dyn HostServices>` 和以斜杠结尾的规范 file URI。见 [嵌入测试](tests/core.rs)。
 
-独立模式的[可运行示例](examples/probe.rs) 将相对路径与 UTF-8 内容交给 `create_provider(root_uri, workspace_id, files)`。初始 revision 和文档版本为 1。通过 query 或 query_with 查询，后者接受 AtomicBool。apply 写会话覆盖，confirm_save 仅接受宿主确认的磁盘内容，close 撤销指定覆盖，release 回收会话。只允许宿主提供已授权的文件。独立模式跳过符号链接、target、.git、node_modules。默认输入预算为 20,000,000 字节，含路径，独立扫描另计每文件开销。
+独立模式的[可运行示例](examples/probe.rs) 将相对路径与 UTF-8 内容交给 `create_provider(root_uri, workspace_id, files)`。初始 revision 和文档版本为 1。通过 query 或 query_with 查询，后者接受 AtomicBool。apply 写会话覆盖，confirm_save 仅接受宿主确认的磁盘内容，close 撤销指定覆盖，release 回收会话。只允许宿主提供已授权的文件。独立模式跳过符号链接、target、.git、node_modules。旧 create_provider 默认输入预算为 20,000,000 字节，含路径。单次 CLI 扫描另计每文件开销。
+
+独立 stdio 以实际已授权文件和草稿计量，初始化、监听重扫与 didSave 不套用单次 CLI 的 20 MB 限制。保存时分块读取已登记路径，核验完整 UTF-8 后替换基线，保留未关闭的草稿。无法确认的磁盘基线撤下，监听重扫可恢复。输入帧仍限 8,000,000 字节。解析需要完整正文，分块读取不等于进程内存固定。
 
 | 操作 | 当前范围 |
 |---|---|

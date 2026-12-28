@@ -221,3 +221,102 @@ fn watched_rename_refreshes_module() {
         uri.join("src/new.rs").unwrap().as_str()
     );
 }
+
+#[test]
+fn stdio_large_disk_save_preserves_draft_and_reads_utf8_tail() {
+    use std::io::{BufRead, BufReader, Read};
+    let dir = std::env::temp_dir().join(format!("hyper-save-{}", std::process::id()));
+    let src = dir.join("src");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::create_dir(&src).unwrap();
+    let path = src.join("lib.rs");
+    std::fs::write(dir.join("Cargo.toml"), "[package]\nname='test'").unwrap();
+    std::fs::write(&path, "pub fn old(){}").unwrap();
+    let root = url::Url::from_directory_path(dir.canonicalize().unwrap()).unwrap();
+    let uri = root.join("src/lib.rs").unwrap();
+    let mut child = run()
+        .arg("--stdio")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut send = |mut m: Value| {
+        m["jsonrpc"] = json!("2.0");
+        let b = m.to_string();
+        write!(input, "Content-Length: {}\r\n\r\n{b}", b.len()).unwrap();
+    };
+    let mut receive = || {
+        let mut s = String::new();
+        output.read_line(&mut s).unwrap();
+        let n = s
+            .trim()
+            .strip_prefix("Content-Length: ")
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        output.read_line(&mut s).unwrap();
+        let mut buf = vec![0; n];
+        output.read_exact(&mut buf).unwrap();
+        serde_json::from_slice::<Value>(&buf).unwrap()
+    };
+    send(json!({"id":1,"method":"initialize","params":{"rootUri":root.as_str()}}));
+    receive();
+    let doc = json!({"uri":uri.as_str()});
+    let symbols = json!({"method":"textDocument/documentSymbol","params":{"textDocument":doc}});
+    let list = |id: u64| {
+        let mut q = symbols.clone();
+        q["id"] = json!(id);
+        q
+    };
+    send(
+        json!({"method":"textDocument/didOpen","params":{"textDocument":{"uri":uri.as_str(),"version":3,"text":"fn draft(){}"}}}),
+    );
+    send(list(2));
+    assert_eq!(receive()["result"][0]["name"], "draft");
+    {
+        let mut disk = std::fs::File::create(&path).unwrap();
+        let chunk = [b' '; 65536];
+        disk.write_all(&chunk[..65533]).unwrap();
+        disk.write_all("//字\n".as_bytes()).unwrap();
+        for _ in 0..305 {
+            disk.write_all(&chunk).unwrap();
+        }
+        disk.write_all("pub fn 尾部(){}".as_bytes()).unwrap();
+    }
+    assert!(path.metadata().unwrap().len() > 20_000_000);
+    send(
+        json!({"method":"textDocument/didSave","params":{"textDocument":doc,"text":"fn spoof(){}"}}),
+    );
+    send(
+        json!({"method":"textDocument/didChange","params":{"textDocument":{"uri":uri.as_str(),"version":2},"contentChanges":[{"text":"fn late(){}"}]}}),
+    );
+    send(list(3));
+    let draft = receive();
+    send(json!({"method":"textDocument/didClose","params":{"textDocument":doc}}));
+    send(list(4));
+    let disk = receive();
+    std::fs::write(&path, [0xff]).unwrap();
+    send(json!({"method":"textDocument/didSave","params":{"textDocument":doc}}));
+    send(list(5));
+    let invalid = receive();
+    std::fs::write(&path, "fn restored(){}").unwrap();
+    send(
+        json!({"method":"workspace/didChangeWatchedFiles","params":{"changes":[{"type":2,"uri":uri.as_str()}]}}),
+    );
+    send(list(6));
+    let restored = receive();
+    send(json!({"id":7,"method":"shutdown"}));
+    receive();
+    send(json!({"method":"exit"}));
+    assert!(child.wait().unwrap().success());
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_file(dir.join("Cargo.toml")).unwrap();
+    std::fs::remove_dir(src).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+    assert_eq!(draft["result"][0]["name"], "draft");
+    assert_eq!(disk["result"][0]["name"], "尾部");
+    assert!(invalid["result"].as_array().unwrap().is_empty());
+    assert_eq!(restored["result"][0]["name"], "restored");
+}

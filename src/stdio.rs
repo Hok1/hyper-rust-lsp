@@ -1,6 +1,43 @@
-use super::*;
-use std::collections::BTreeMap;
-use std::io::{self, BufRead, Read, Write};
+use super::{Provider, with_budget};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{self, BufRead, Read, Write},
+    path::Path,
+};
+use url::Url;
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+#[path = "scan.rs"]
+mod scan;
+
+// Only the process-owned adapter accounts for the actual authorized inputs.
+// Embedded providers retain their caller-specified hard lease.
+fn install(root: &Path, current: &mut Option<Provider>) -> Result<()> {
+    let files = scan::sources(root, None)?;
+    let bytes = files
+        .iter()
+        .try_fold(0usize, |n, (path, text)| {
+            n.checked_add(path.len())?.checked_add(text.len())
+        })
+        .ok_or("input size overflow")?;
+    let input = files
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    if let Some(h) = current {
+        h.budget = h
+            .used_overlays()
+            .checked_add(bytes)
+            .ok_or("input size overflow")?;
+        h.replace_files(h.revision(), input)?;
+    } else {
+        let uri = Url::from_directory_path(root).map_err(|_| "invalid root")?;
+        *current = Some(with_budget(uri.as_str(), "stdio", input, bytes)?);
+    }
+    Ok(())
+}
+
 fn frame(input: &mut impl BufRead) -> Result<Option<Value>> {
     let mut size = None;
     loop {
@@ -21,7 +58,7 @@ fn frame(input: &mut impl BufRead) -> Result<Option<Value>> {
     input.read_exact(&mut bytes)?;
     Ok(Some(serde_json::from_slice(&bytes)?))
 }
-pub fn serve() -> Result<()> {
+pub fn serve_stdio() -> Result<()> {
     use std::sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -92,8 +129,9 @@ pub fn serve() -> Result<()> {
                 let path = Url::parse(p["rootUri"].as_str().ok_or("rootUri")?)?
                     .to_file_path()
                     .map_err(|_| "file root")?;
-                root = Some(path.canonicalize()?);
-                host = Some(load(&path, "stdio")?);
+                let path = path.canonicalize()?;
+                install(&path, &mut host)?;
+                root = Some(path);
                 json!({"capabilities":{"definitionProvider":true,"implementationProvider":true,"referencesProvider":true,"hoverProvider":true,"typeDefinitionProvider":true,"documentSymbolProvider":true,"workspaceSymbolProvider":true,"textDocumentSync":{"openClose":true,"change":1,"save":true}}})
             }
             "textDocument/didOpen" | "textDocument/didChange" => {
@@ -102,38 +140,61 @@ pub fn serve() -> Result<()> {
                     .or_else(|| p["contentChanges"][0]["text"].as_str());
                 if let (Some(h), Some(text), Some(version)) =
                     (&mut host, text, doc["version"].as_u64())
-                    && h.apply("stdio", uri, version, text).is_ok()
                 {
-                    versions.insert(uri.to_owned(), version);
+                    h.budget = h
+                        .used_overlays()
+                        .checked_add(text.len())
+                        .ok_or("input size overflow")?;
+                    if h.apply("stdio", uri, version, text).is_ok() {
+                        versions.insert(uri.to_owned(), version);
+                    }
                 }
                 continue;
             }
             "workspace/didChangeWatchedFiles" => {
                 // Never follow event-supplied paths. Refresh only the initialized root.
-                if let (Some(h), Some(root)) = (&mut host, &root)
+                if let Some(root) = &root
                     && p["changes"]
                         .as_array()
                         .is_some_and(|changes| !changes.is_empty())
                 {
-                    let files = read_sources(root)?;
-                    h.replace_files(h.revision(), borrow_sources(&files))?;
+                    install(root, &mut host)?;
                 }
                 continue;
             }
             "textDocument/didSave" => {
                 if let (Some(h), Some(root)) = (&mut host, &root)
-                    && let Some(path) = Url::parse(uri)
-                        .ok()
-                        .and_then(|u| u.to_file_path().ok())
-                        .and_then(|p| p.canonicalize().ok())
-                    && path.starts_with(root)
-                    && Url::from_file_path(&path).is_ok_and(|u| u.as_str() == uri)
-                    && path
-                        .metadata()
-                        .is_ok_and(|m| m.is_file() && m.len() <= 20_000_000)
-                    && let Ok(text) = fs::read_to_string(path)
+                    && let Some(name) = h.relative(uri)
+                    && h.files.contains_key(&name)
+                    && doc["version"]
+                        .as_u64()
+                        .is_none_or(|v| versions.get(uri) == Some(&v))
                 {
-                    h.confirm_save(uri, h.revision(), &text)?;
+                    // This worker owns all revisions. Never take text or paths from
+                    // a save notification as evidence of a successful disk write.
+                    let path = root.join(&name);
+                    let disk = path
+                        .canonicalize()
+                        .ok()
+                        .filter(|p| {
+                            p.starts_with(root)
+                                && Url::from_file_path(p).is_ok_and(|u| u.as_str() == uri)
+                        })
+                        .and_then(|p| scan::read_disk(&p).ok());
+                    if let Some(text) = disk {
+                        let budget = h.used_overlays();
+                        h.commit_saved(name, text.into(), budget);
+                    } else {
+                        // Withdraw only the unconfirmed base. Preserve open drafts
+                        // until close. A watched rescan can authorize it again.
+                        let files = h.files.clone();
+                        let input = files
+                            .iter()
+                            .filter(|(path, _)| **path != name)
+                            .map(|(path, text)| (path.as_str(), text.as_ref()))
+                            .collect();
+                        h.replace_files(h.revision(), input)?;
+                    }
                 }
                 continue;
             }
