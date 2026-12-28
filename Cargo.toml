@@ -19,4 +19,4 @@ serde={version="1",features=["derive","rc"]}
 toml={version="0.9",default-features=false,features=["parse","serde","std"]}
 url="2"
 percent-encoding="2"
-hyper-lsp-core = { git = "https://github.com/Hok1/hyper-lsp-core", rev = "e8bd8706c55b48cf10d7a20ae512cb5366377f8f", default-features = false }
+hyper-lsp-core = { git = "https://github.com/Hok1/hyper-lsp-core", rev = "cae77edb694b1dc2ca7b4fcc8efa6e2817434608", default-features = false }

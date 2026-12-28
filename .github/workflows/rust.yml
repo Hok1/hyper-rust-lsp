@@ -1,7 +1,7 @@
 name: Overlay control
 on:
   push:
-    branches: [release/rust-overlay-control-61]
+    branches: [release/rust-rebind-red-61]
 permissions:
   contents: read
 jobs:

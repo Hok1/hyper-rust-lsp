@@ -958,6 +958,7 @@ fn prepared_scope_excludes_unrelated_siblings() {
     };
     #[derive(Default)]
     struct Trace {
+        digests: usize,
         calls: usize,
         entries: usize,
         bytes: usize,
@@ -970,6 +971,7 @@ fn prepared_scope_excludes_unrelated_siblings() {
     }
     impl WorkspaceFiles for Host {
         fn confirmed_digest(&self, u: &str) -> Result<Option<[u8; 32]>> {
+            self.trace.lock().unwrap().digests += 1;
             if self.epoch.load(SeqCst) == 3 && u.ends_with("noise7.rs") {
                 return Ok(None);
             }
@@ -1242,6 +1244,17 @@ fn prepared_scope_excludes_unrelated_siblings() {
             collect(&base, &bh, &ask, &c).direct(&ask).unwrap().uri,
             MODEL
         );
+        let witness = bh
+            .host
+            .prepare_candidates("edits", rust.analysis(), &c)
+            .unwrap()
+            .unwrap();
+        assert!(
+            bh.host
+                .rebind_candidates("edits", &witness, &c)
+                .unwrap()
+                .is_none()
+        );
         let mut previous = None;
         let child = format!("{ROOT}api/src/added.rs");
         let manifest = format!("{ROOT}app/Cargo.toml");
@@ -1291,6 +1304,16 @@ fn prepared_scope_excludes_unrelated_siblings() {
             let (candidate, ch) = bind(edits.clone());
             *host.trace.lock().unwrap() = Trace::default();
             // Baseline. Only this call changes for the typed transition experiment.
+            let stop = Cancellation::default();
+            stop.cancel();
+            assert!(matches!(
+                ch.host.rebind_candidates("edits", &witness, &stop),
+                Err(Error::Cancelled)
+            ));
+            assert!(matches!(
+                hb.host.rebind_candidates("b", &witness, &c),
+                Err(Error::Denied)
+            ));
             let ready = candidate.prepare_candidates(&ch, "edits", &c).unwrap();
             let got = collect(&candidate, &ch, &ask, &c);
             let t = std::mem::take(&mut *host.trace.lock().unwrap());
@@ -1316,6 +1339,11 @@ fn prepared_scope_excludes_unrelated_siblings() {
                 _ => assert_eq!(got.direct(&ask).unwrap().uri, MODEL),
             }
             assert_eq!(collect(&p, &h, &q, &c).direct(&q).unwrap().uri, MODEL);
+            assert!(ready);
+            assert_eq!(
+                t.digests, 0,
+                "unchanged saved coverage must not be recalibrated"
+            );
             previous = Some((candidate, ch));
         }
         host.epoch.store(0, SeqCst);
