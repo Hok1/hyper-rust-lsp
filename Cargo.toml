@@ -8,6 +8,7 @@ autobins=false
 description="Offline Rust navigation library with Hyper LSP Core integration"
 repository="https://github.com/Hok1/hyper-rust-lsp"
 [features]
+symbol-preview=["sqlite"]
 default = ["syn/default"]
 serial-init = []
 sqlite = ["hyper-lsp-core/sqlite"]
@@ -20,4 +21,4 @@ serde={version="1",features=["derive","rc"]}
 toml={version="0.9",default-features=false,features=["parse","serde","std"]}
 url="2"
 percent-encoding="2"
-hyper-lsp-core = { git = "https://github.com/Hok1/hyper-lsp-core", rev = "ea477d99482399fb556bafe4fa8a4e46aa87014f", default-features = false }
+hyper-lsp-core = { git = "https://github.com/Hok1/hyper-lsp-core", rev = "2989e534a88e5c49dc1497a6899b23614c6a4eb1", default-features = false }
