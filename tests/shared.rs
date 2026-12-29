@@ -1775,7 +1775,7 @@ fn admission_sample() {
         .unwrap()
         .parse::<usize>()
         .unwrap();
-    let real = include_str!("../src/lib.rs");
+    let real = include_str!("../public/desktop/src-tauri/src/turn_changes.rs");
     let text = match case.as_str() {
         "real" => real.to_owned(),
         "sparse" => format!("//{}\n{BASE}", "-".repeat(real.len() - BASE.len() - 3)),
