@@ -31,21 +31,38 @@ pub(crate) struct Connection {
 // syn owns an opaque AST and token stream. Charge the larger of the
 // host scratch floor and an estimate for source spans plus lexical units.
 // Long identifiers do not cost one AST node per byte. Punctuation and
-// word starts are deliberately counted even inside comments and literals.
+// word starts inside literals and after the first token remain conservative.
+// Only discard ordinary line comments before the first token. At that point
+// no raw string, macro or block comment can hide the apparent comment prefix.
 fn parser_workspace(text: &str, floor: usize, c: &Cancellation) -> Result<usize> {
     let mut units = 0usize;
     let mut word = false;
-    for chunk in text.as_bytes().chunks(4096) {
-        if c.cancelled() {
+    let mut preamble = true;
+    let mut comment = false;
+    for (i, &byte) in text.as_bytes().iter().enumerate() {
+        if i % 4096 == 0 && c.cancelled() {
             return Err(Error::Cancelled);
         }
-        for &byte in chunk {
-            let next = byte.is_ascii_alphanumeric() || byte == b'_' || !byte.is_ascii();
-            if !byte.is_ascii_whitespace() && (!next || !word) {
-                units += 1;
-            }
-            word = next;
+        if comment {
+            comment = byte != b'\n';
+            continue;
         }
+        if preamble && !byte.is_ascii_whitespace() {
+            let rest = &text.as_bytes()[i..];
+            if rest.starts_with(b"//")
+                && !rest.starts_with(b"//!")
+                && (!rest.starts_with(b"///") || rest.starts_with(b"////"))
+            {
+                comment = true;
+                continue;
+            }
+            preamble = false;
+        }
+        let next = byte.is_ascii_alphanumeric() || byte == b'_' || !byte.is_ascii();
+        if !byte.is_ascii_whitespace() && (!next || !word) {
+            units += 1;
+        }
+        word = next;
     }
     let tokens = units.saturating_mul(std::mem::size_of::<syn::Item>());
     Ok(floor.max(

@@ -54,3 +54,13 @@ jobs:
       - name: Desktop SDK configuration
         run: cargo test --offline --locked --no-default-features --features sqlite --test core --test shared --test persisted --test manifest -- --test-threads=1
       - run: cargo run --offline --locked --no-default-features --features sqlite --example host_rust
+      - name: Isolated Rust parser admission samples
+        run: |
+          foreach ($cap in '100000000','200000000') {
+            foreach ($case in 'real','dense','sparse') {
+              $env:RUST_BUDGET = $cap
+              $env:RUST_SAMPLE = $case
+              cargo test --release --offline --locked --no-default-features --features sqlite --test shared -- --ignored --exact admission_sample --nocapture
+              if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            }
+          }
