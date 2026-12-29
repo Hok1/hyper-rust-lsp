@@ -79,7 +79,7 @@ impl<'a> Projection<'a> {
 }
 
 // The seal only covers the file-local H1 rows. It never certifies Cargo reachability.
-pub(super) const MARKER: &str = "rust:local-declaration-section:v1";
+pub(super) const MARKER: &str = "names/v1/rust";
 // Pending children are a topology issue, carried as Partial by the graph proof.
 // This marker covers only the exact file-local list of H1 declaration spans.
 pub(super) fn proven(leaf: Option<&Index>) -> bool {
@@ -257,16 +257,31 @@ impl Catalog {
             return Err(Error::Stale);
         }
         let h = self.host.upgrade().ok_or(Error::Stale)?;
-        let keys = [MARKER.to_owned()];
+        let keys = [term.to_lowercase()];
+        let needle = &keys[0];
+        let _needle = h.reserve(needle.capacity())?;
         let query = CandidateQuery {
             session: &self.session,
             revision: self.revision,
             analysis: &self.spec,
             proven_keys: Some(&keys),
         };
-        let mut plan = h
-            .plan_projection(&self.scope, MARKER, query, c)?
-            .ok_or(Error::Unavailable)?;
+        // Empty input requests every declaration, including unnamed search results.
+        let mut plan = if needle.is_empty() {
+            let all = [MARKER.to_owned()];
+            h.plan_projection(
+                &self.scope,
+                MARKER,
+                CandidateQuery {
+                    proven_keys: Some(&all),
+                    ..query
+                },
+                c,
+            )?
+        } else {
+            h.plan_names(&self.scope, MARKER, query, c)?
+        }
+        .ok_or(Error::Unavailable)?;
         let verify = || -> Result<()> {
             // No-key planning validates this sealed binding without visiting any payload.
             h.plan_projection(
@@ -300,8 +315,6 @@ impl Catalog {
             sections: 0,
             bytes: 0,
         };
-        let needle = term.to_lowercase();
-        let _needle = h.reserve(needle.capacity())?;
         loop {
             let mut staged = None;
             if !h.next_section(&self.scope, &mut plan, c, &mut |uri, row| {
@@ -321,7 +334,7 @@ impl Catalog {
             if !projection.locally_complete() {
                 return Err(Error::Unavailable);
             }
-            projection.visit(&needle, c, |name, kind, range| {
+            projection.visit(needle, c, |name, kind, range| {
                 leases.push(h.reserve(uri.len() + kind.len() + name.len() + 4)?);
                 page.push(Item {
                     uri: uri.clone(),

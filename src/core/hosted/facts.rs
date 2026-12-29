@@ -277,7 +277,7 @@ pub(in crate::core) fn extract(
         let hosted = (!hosted_overflow).then_some(&packet);
         #[cfg(all(windows, feature = "sqlite"))]
         if out.wants_candidate_keys() {
-            crate::core::ready::publish(file, leaf.as_ref(), out).map_err(status)?;
+            crate::core::ready::publish(file, leaf.as_ref(), c, out).map_err(status)?;
         }
         let mut count = Measure { len: 4, cancel: c };
         let failure = |_| {

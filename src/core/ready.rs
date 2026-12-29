@@ -18,7 +18,12 @@ fn local(path: &str) -> bool {
 }
 const GRAPH: &str = "rust:graph";
 
-pub(super) fn publish(file: &str, part: Option<&Index>, out: &mut FactWriter<'_>) -> Result<()> {
+pub(super) fn publish(
+    file: &str,
+    part: Option<&Index>,
+    c: &Cancellation,
+    out: &mut FactWriter<'_>,
+) -> Result<()> {
     // Never elide a module edge, a cfg gap or a definition which can bind
     // outside its own module. Unknown syntax must participate in every plan.
     let _lease = out.scratch(file.len().saturating_mul(2).saturating_add(128))?;
@@ -37,8 +42,30 @@ pub(super) fn publish(file: &str, part: Option<&Index>, out: &mut FactWriter<'_>
     } else {
         keys.push(GRAPH.into());
     }
-    if super::symbols::proven(part) {
-        keys.push(super::symbols::MARKER.into());
+    let _names;
+    if let Some(index) = part
+        && super::symbols::proven(part)
+    {
+        use super::symbols::MARKER;
+        // Publish complete names only. Core seals and deduplicates the file's keys.
+        let names = index
+            .defs
+            .iter()
+            .map(|d| d.path.rsplit("::").next().unwrap());
+        let bytes = names.clone().fold(0usize, |n, name| {
+            n.saturating_add(size_of::<String>() + MARKER.len() + 1)
+                .saturating_add(name.len().saturating_mul(3))
+        });
+        _names = out.scratch(bytes.max(1))?;
+        keys.try_reserve_exact(index.defs.len().saturating_add(1))
+            .map_err(|_| Error::BudgetExceeded)?;
+        keys.push(MARKER.into());
+        for name in names {
+            if c.cancelled() {
+                return Err(Error::Cancelled);
+            }
+            keys.push(format!("{MARKER}:{}", name.to_lowercase()));
+        }
     }
     out.candidate_keys(&keys)
 }

@@ -202,7 +202,7 @@ fn stable_section_pages() {
 #[test]
 fn only_proven_rust_payloads_authorize_symbol_visits() {
     use std::sync::atomic::{AtomicBool, Ordering};
-    const MARKER: &str = "rust:local-declaration-section:v1";
+    const MARKER: &str = "names/v1/rust";
     struct Source {
         bad: bool,
         denied: AtomicBool,
