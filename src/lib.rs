@@ -510,9 +510,7 @@ impl Index {
                     self.parts.insert(file.into(), Arc::default());
                     return Ok(());
                 };
-                let mut part = source
-                    .leaf(self, files, (file, &input), module, base, (id, c))?
-                    .unwrap_or_else(|| self.prepare(files, file, module, base, None, &input.text));
+                let mut part = source.leaf(self, files, (file, &input), module, base, (id, c))?;
                 if input.calibration
                     && let Some(caret) = part.dot.as_ref().map(|d| d.caret)
                     && let Some(leaf) = Arc::get_mut(&mut part)

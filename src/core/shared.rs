@@ -309,7 +309,7 @@ impl Connection {
         module: &str,
         base: &str,
         (id, c): (&str, &Cancellation),
-    ) -> Result<Option<Arc<Index>>> {
+    ) -> Result<Arc<Index>> {
         if c.cancelled() {
             return Err(Error::Cancelled);
         }
@@ -328,13 +328,10 @@ impl Connection {
         // An incompatible Cargo context must use the original source parser.
         // Charge its scratch space even though we skipped joint extraction.
         if context.configured_target != library_projection(file, &context.features) {
-            if self.host.has_manifest() {
-                let _lease =
-                    self.session
-                        .reserve(parser_workspace(text, self.working_bytes, c)?)?;
-                return Ok(Some(context.prepare(files, file, module, base, None, text)));
-            }
-            return Ok(None);
+            let _lease = self
+                .session
+                .reserve(parser_workspace(text, self.working_bytes, c)?)?;
+            return Ok(context.prepare(files, file, module, base, None, text));
         }
         let projection: Option<Index> = match &input.analyzed {
             Some(bound) => Self::decode(bound.facts.as_slice(), |nav, _| nav)?,
@@ -342,7 +339,7 @@ impl Connection {
         };
         let Some(mut part) = projection else {
             // A null navigation projection is a recorded syntax failure.
-            return Ok(Some(Arc::new(Index {
+            return Ok(Arc::new(Index {
                 incomplete: true,
                 filename: file.into(),
                 source: Some(text.clone()),
@@ -353,7 +350,7 @@ impl Connection {
                     .chain(text.match_indices('\n').map(|(i, _)| i + 1))
                     .collect(),
                 ..Index::default()
-            })));
+            }));
         };
         if part.filename.as_ref() != file
             || part.module != "@"
@@ -451,6 +448,6 @@ impl Connection {
                 true
             });
         }
-        Ok(Some(Arc::new(part)))
+        Ok(Arc::new(part))
     }
 }
