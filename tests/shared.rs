@@ -1715,3 +1715,24 @@ fn clean_handoff_reuses_saved_definition_and_structure_without_the_draft() {
     drop((p, h, session, fresh, handle));
     assert_eq!(budget.in_use(), 0);
 }
+#[test]
+fn comment_banner_does_not_consume_ast_nodes() {
+    let code = format!("//{}\n{BASE}", "-".repeat(1_000_000));
+    let budget = Arc::new(Budget::new(100_000_000));
+    let rt = Runtime::new("W", ROOT, budget.clone()).unwrap();
+    let rust = SharedRust::install(&rt, ROOT, "demo", 2_000_000).unwrap();
+    rt.apply(&[
+        saved("file:///demo/Cargo.toml", "[package]\nname='demo'"),
+        saved(LIB, &code),
+    ])
+    .unwrap();
+    let (p, h) = rust.connect("a", 4_000_000).unwrap();
+    let (q, page) = definition(&p, &h, LIB, 1, 21);
+    assert_eq!(
+        page.direct(&q).map(|i| i.name.as_str()),
+        Some("go"),
+        "{:?}",
+        page.status
+    );
+    assert_eq!(rust.parses(), 1);
+}
