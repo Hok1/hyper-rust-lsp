@@ -141,8 +141,10 @@ impl RustProvider {
         #[cfg(all(windows, feature = "sqlite"))]
         let scope = self.scope.lock().map_err(|_| Error::Unavailable)?.clone();
         #[cfg(all(windows, feature = "sqlite"))]
-        if r.operation == Operation::Definition
-            && r.document.is_some()
+        if matches!(
+            r.operation,
+            Operation::Definition | Operation::References | Operation::Implementation
+        ) && r.document.is_some()
             && let Some(scope) = scope
         {
             return self.projected(h, r, c, completion, &scope, query);

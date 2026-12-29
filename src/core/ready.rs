@@ -16,6 +16,12 @@ fn local(path: &str) -> bool {
         }
     }
 }
+// Late binding replaces @module| and relative prefixes, never the last identifier.
+fn terminal(path: &str) -> &str {
+    let tail = path.split_once('|').map_or(path, |(_, tail)| tail);
+    tail.rsplit("::").next().unwrap()
+}
+
 const GRAPH: &str = "rust:graph";
 
 pub(super) fn publish(
@@ -28,6 +34,7 @@ pub(super) fn publish(
     // outside its own module. Unknown syntax must participate in every plan.
     let _lease = out.scratch(file.len().saturating_mul(2).saturating_add(128))?;
     let mut keys = vec![format!("source:{file}")];
+    let _usage;
     if let Some(i) = part
         && !i.incomplete
         && i.relations().children.is_empty()
@@ -36,6 +43,39 @@ pub(super) fn publish(
         && let Some(name) = crate::terminal_name(file)
     {
         keys.push(format!("module:{name}"));
+        let rel = i.relations();
+        let terms = i
+            .refs
+            .names
+            .iter()
+            .map(|p| ("use", terminal(p)))
+            .chain(
+                rel.implementations
+                    .iter()
+                    .map(|(p, _)| ("impl", terminal(p))),
+            )
+            .chain(
+                rel.aliases
+                    .values()
+                    .flatten()
+                    .map(|p| ("alias", terminal(p))),
+            );
+        let mut count = 0usize;
+        let bytes = terms.clone().fold(0usize, |sum, (kind, term)| {
+            count += 1;
+            sum.saturating_add(size_of::<String>() + kind.len() + 1 + term.len())
+        });
+        if bytes != 0 {
+            _usage = out.scratch(bytes)?;
+            keys.try_reserve_exact(count)
+                .map_err(|_| Error::BudgetExceeded)?;
+            for (kind, term) in terms {
+                if c.cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                keys.push(format!("{kind}:{term}"));
+            }
+        }
         if i.pending_modules {
             keys.push("rust:pending".into());
         }
@@ -346,6 +386,64 @@ impl RustProvider {
                             }
                             for d in part.defs.iter().filter(|d| (d.start..d.end).contains(&at)) {
                                 index.resolve_observing(d.path.clone(), &mut need);
+                            }
+                        }
+                    }
+                    if matches!(
+                        r.operation,
+                        Operation::References | Operation::Implementation
+                    ) && let Some(text) = index
+                        .parts
+                        .get(file.as_ref())
+                        .and_then(|p| p.source.as_deref())
+                        && let Some(pos) = r.position
+                        && let Some(at) = index.offset_at(&file, text, &serde_json::json!(pos))
+                    {
+                        let targets = index.paths_at(&file, at);
+                        let mut names: std::collections::BTreeSet<_> =
+                            targets.iter().map(|p| terminal(p)).collect();
+                        // A prefix alias preserves the last identifier. A whole-path
+                        // rename can change it. Follow reverse edges to a fixed point,
+                        // repeating the proof when additional files supply aliases.
+                        loop {
+                            if c.cancelled() {
+                                return Err(Error::Cancelled);
+                            }
+                            let before = names.len();
+                            for (key, values) in &index.relations().aliases {
+                                if values.iter().any(|v| names.contains(terminal(v))) {
+                                    names.insert(terminal(key));
+                                }
+                            }
+                            if names.len() == before {
+                                break;
+                            }
+                        }
+                        // A use can come through a sibling's re-export. Load all
+                        // prefix suppliers before checking the candidate's identity.
+                        let references = r.operation == Operation::References;
+                        for part in index.parts.values() {
+                            let mut resolve = |path: &str| {
+                                if names.contains(terminal(path)) {
+                                    index.resolve_observing(path.to_owned(), &mut need);
+                                }
+                            };
+                            if references {
+                                for path in &part.refs.names {
+                                    resolve(path);
+                                }
+                            } else {
+                                for (path, _) in &part.relations().implementations {
+                                    resolve(path);
+                                }
+                            }
+                        }
+                        for term in names {
+                            for kind in ["alias", if references { "use" } else { "impl" }] {
+                                let key = format!("{kind}:{term}");
+                                if keys.insert(key.clone()) {
+                                    added.push(key);
+                                }
                             }
                         }
                     }

@@ -99,7 +99,7 @@ impl SharedRust {
         };
         #[cfg(all(windows, feature = "sqlite"))]
         let spec = Analysis {
-            config: format!("{}:symbol-names-1", spec.config),
+            config: format!("{}:symbol-names-1:links-2", spec.config),
             ..spec
         };
         let parses = Arc::new(AtomicUsize::new(0));

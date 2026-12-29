@@ -1046,6 +1046,22 @@ fn prepared_scope_excludes_unrelated_siblings() {
         );
     }
     decl.push_str(&all.0[&lib]);
+    // The owner and both consumers live in separate terminal modules. Neither
+    // use nor impl spells the queried Render name, even as an import.
+    decl.push_str("\npub mod bridge; pub mod user; pub mod worker;\n");
+    let bridge = format!("{ROOT}api/src/bridge.rs");
+    all.0
+        .insert(bridge.clone(), "pub use super::Render as Pigment;".into());
+    let user = format!("{ROOT}api/src/user.rs");
+    let worker = format!("{ROOT}api/src/worker.rs");
+    all.0.insert(
+        user.clone(),
+        "pub fn check<T: super::bridge::Pigment>() {}".into(),
+    );
+    all.0.insert(
+        worker.clone(),
+        "pub struct C; impl super::bridge::Pigment for C { fn draw(&self) {} }".into(),
+    );
     all.0.insert(lib.clone(), decl.into());
     let host = Arc::new(Host {
         epoch: 1.into(),
@@ -1152,6 +1168,48 @@ fn prepared_scope_excludes_unrelated_siblings() {
         refs.operation = Operation::References;
         refs.include_declaration = Some(false);
         refs.limit = Some(200);
+        for operation in [Operation::References, Operation::Implementation] {
+            let mut page = refs.clone();
+            page.operation = operation;
+            page.limit = Some(1);
+            let (oracle, oh) = bind(session.clone());
+            let mut rows = 0;
+            loop {
+                let expected = collect(&oracle, &oh, &page, &c);
+                *host.trace.lock().unwrap() = Trace::default();
+                let got = collect(&p, &h, &page, &c);
+                let trace = std::mem::take(&mut *host.trace.lock().unwrap());
+                assert_eq!(
+                    serde_json::to_value(&got).unwrap(),
+                    serde_json::to_value(expected).unwrap()
+                );
+                let noise = trace
+                    .reads
+                    .iter()
+                    .filter(|uri| uri.contains("/noise"))
+                    .count();
+                println!(
+                    "relation {pass} {:?} reads={} unrelated={noise} entries={}",
+                    page.operation,
+                    trace.reads.len(),
+                    trace.entries
+                );
+                assert_eq!((noise, trace.entries), (0, 0));
+                rows += got.items.len();
+                page.cursor = got.next_cursor;
+                if page.cursor.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(
+                rows,
+                if page.operation == Operation::Implementation {
+                    3
+                } else {
+                    8
+                }
+            );
+        }
         let answer = collect(&p, &h, &refs, &c);
         println!(
             "reference control {pass} {:?} {:?}",
@@ -1170,7 +1228,10 @@ fn prepared_scope_excludes_unrelated_siblings() {
                 .map(|it| (it.uri.as_str(), it.range.start.line))
                 .collect::<Vec<_>>(),
             [
+                (bridge.as_str(), 0),
                 (lib.as_str(), 9),
+                (user.as_str(), 0),
+                (worker.as_str(), 0),
                 (MAIN, 0),
                 (MAIN, 2),
                 (MAIN, 3),
@@ -1219,6 +1280,16 @@ fn prepared_scope_excludes_unrelated_siblings() {
                 assert!(!prepared);
             } else {
                 assert!(prepared);
+            }
+            for operation in [Operation::Implementation, Operation::References] {
+                let mut request = ask.clone();
+                request.operation = operation;
+                request.include_declaration = Some(true);
+                assert_eq!(
+                    serde_json::to_value(collect(&candidate, &ch, &request, &c)).unwrap(),
+                    serde_json::to_value(collect(&oracle, &oh, &request, &c)).unwrap(),
+                    "{statement}"
+                );
             }
             let got = collect(&candidate, &ch, &ask, &c);
             assert_eq!(
