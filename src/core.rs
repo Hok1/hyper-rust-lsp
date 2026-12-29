@@ -474,3 +474,38 @@ impl LanguageProvider for RustProvider {
 }
 mod editor;
 mod hosted;
+
+#[cfg(all(windows, feature = "symbol-preview"))]
+impl RustProvider {
+    // Test-only: keep one normal Rust binding while streaming the ordinary H1 oracle.
+    pub fn symbol_oracle(
+        &self,
+        h: &Handle,
+        c: &Cancellation,
+        mut output: impl FnMut(usize, Page),
+        terms: &[(&str, usize)],
+    ) -> Vec<String> {
+        let r:Request=serde_json::from_value(serde_json::json!({"contract":"H1","workspaceId":"w","requestId":"symbols","sessionId":"a","revision":h.revision(),"operation":"workspaceSymbol","query":""})).unwrap();
+        self.with_snapshot(h, &r, c, None, |engine| {
+            for (i, (term, limit)) in terms.iter().enumerate() {
+                let mut q = serde_json::to_value(&r).unwrap();
+                q["query"] = (*term).into();
+                q["limit"] = (*limit).into();
+                loop {
+                    let page: Page =
+                        serde_json::from_value(engine.query_snapshot(&q, || false)).unwrap();
+                    assert!(matches!(page.status, Status::Ok | Status::Partial));
+                    let cursor = page.next_cursor.clone();
+                    output(i, page);
+                    if let Some(next) = cursor {
+                        q["cursor"] = next.into()
+                    } else {
+                        break;
+                    }
+                }
+            }
+            engine.index.parts.keys().cloned().collect()
+        })
+        .unwrap()
+    }
+}
