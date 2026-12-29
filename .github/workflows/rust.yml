@@ -1,7 +1,7 @@
 name: Rust
 on:
   push:
-    branches: [main, 'release/**']
+    branches: [main]
   pull_request:
   workflow_dispatch:
 permissions:
@@ -28,10 +28,14 @@ jobs:
           import json, pathlib, subprocess
           rev = pathlib.Path('docs/CORE_REVISION').read_text().strip()
           source = f'git+https://github.com/Hok1/hyper-lsp-core?rev={rev}#{rev}'
-          for flags in ([], ['--no-default-features'], ['--features', 'sqlite']):
+          for flags in ([], ['--no-default-features'], ['--features', 'sqlite'], ['--no-default-features', '--features', 'sqlite']):
               data = subprocess.check_output(['cargo', 'metadata', '--offline', '--locked',
                                               '--format-version', '1', '--filter-platform',
                                               'x86_64-pc-windows-msvc', *flags])
+              package = next(p for p in json.loads(data)['packages'] if p['name'] == 'hyper-rust-lsp')
+              kinds = {k for t in package['targets'] for k in t['kind']}
+              if 'lib' not in kinds or 'bin' in kinds:
+                  raise SystemExit('Expected embedded library without binary targets')
               cores = [(p['version'], p['source']) for p in json.loads(data)['packages']
                        if p['name'] == 'hyper-lsp-core']
               print(flags, cores)
@@ -47,11 +51,6 @@ jobs:
       - run: cargo test --offline --locked --test lookup -- --ignored --exact sample_symbol_pages --nocapture
       - run: cargo test --offline --locked --test lookup -- --ignored --exact sample_core_leases --nocapture
       - run: cargo tree --offline --locked --features sqlite -i hyper-lsp-core
-      - run: python scripts/measure.py x86_64-pc-windows-msvc
-      - uses: actions/upload-artifact@v4
-        with:
-          name: native-x86_64-pc-windows-msvc
-          path: dist/*
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 14
+      - name: Desktop SDK configuration
+        run: cargo test --offline --locked --no-default-features --features sqlite --test core --test shared --test persisted --test manifest -- --test-threads=1
+      - run: cargo run --offline --locked --no-default-features --features sqlite --example host_rust

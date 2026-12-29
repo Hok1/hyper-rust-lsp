@@ -1,6 +1,6 @@
 # Rust Agent · Hok1/hyper-rust-lsp
 
-交付 hyper_rust_lsp 库、hyper-rust-lsp --stdio 和 CLI。分析目标是用户 Rust 工程，不能把目标的依赖编译进语言服务。只消费 Core 提供的文档与索引接口。
+交付 hyper_rust_lsp 库。分析目标是用户 Rust 工程，不能把目标的依赖编译进语言服务。只消费 Core 提供的文档与索引接口。
 
 ## 分步交付
 
