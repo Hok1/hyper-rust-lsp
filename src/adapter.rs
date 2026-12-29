@@ -1,8 +1,4 @@
-#[path = "stdio.rs"]
-mod stdio;
 use super::*;
-#[doc(hidden)]
-pub use stdio::serve_stdio;
 pub struct Provider {
     dependencies: Map<(String, String), Provider>,
     pub(super) features: Arc<Features>,

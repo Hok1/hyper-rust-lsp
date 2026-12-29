@@ -2,7 +2,7 @@
 
 use hyper_lsp_core::{hosted::*, shared::Runtime, *};
 use hyper_rust_lsp::core::{SharedRust, TrustedLibraryTarget};
-use std::{fs, path::PathBuf, process::Command, sync::Arc, time::Instant};
+use std::{fs, path::PathBuf, sync::Arc, time::Instant};
 
 const ROOT: &str = "file:///pair/api/";
 const LIB: &str = "file:///pair/api/src/lib.rs";
@@ -276,43 +276,6 @@ fn only_authorized_base_facts_survive() {
             }
         }
     }
-}
-
-#[test]
-fn cli_query_reopens_cache_and_rejects_project_directory() {
-    let tmp = Scratch::new("cli");
-    let cache = tmp.0.join("db");
-    fs::create_dir(&cache).unwrap();
-    let root = fs::canonicalize("fixtures/pair/api").unwrap();
-    let uri = url::Url::from_directory_path(&root)
-        .unwrap()
-        .join("src/lib.rs")
-        .unwrap();
-    let request = tmp.0.join("q.json");
-    fs::write(&request,serde_json::json!({"contract":"H1","workspaceId":"w","sessionId":"s","requestId":"r","revision":1,"operation":"definition","document":{"uri":uri.as_str(),"version":1},"position":{"line":1,"character":17}}).to_string()).unwrap();
-    let run = |dir: &std::path::Path| {
-        Command::new(env!("CARGO_BIN_EXE_hyper-rust-lsp"))
-            .args(["query", "--root"])
-            .arg(&root)
-            .arg("--request")
-            .arg(&request)
-            .arg("--cache-dir")
-            .arg(dir)
-            .args(["--cache-stats", "--json"])
-            .output()
-            .unwrap()
-    };
-    for (hits, parses) in [(0, 2), (2, 0)] {
-        let result = run(&cache);
-        assert!(result.status.success(), "{result:?}");
-        let page: Page = serde_json::from_slice(&result.stdout).unwrap();
-        assert_eq!(page.items[0].name, "Render");
-        assert_eq!(page.revision, 1);
-        let stats: serde_json::Value = serde_json::from_slice(&result.stderr).unwrap();
-        assert_eq!(stats["hits"], hits);
-        assert_eq!(stats["parses"], parses);
-    }
-    assert!(!run(&root).status.success());
 }
 
 #[test]

@@ -4,27 +4,20 @@
 
 ## 复现
 
-Windows 发布 CLI 仅使用内存。以下持久化示例需从源码显式启用 sqlite 特性。所有编辑器请求使用宿主 Runtime，无需额外进程。
+宿主 Runtime 可显式启用 sqlite。
 
 ~~~powershell
 cargo fetch --locked
 cargo tree --features sqlite -i hyper-lsp-core --locked --offline
 cargo test --offline --locked -j1 --features sqlite --test shared --test persisted -- --test-threads=1 --nocapture
-cargo build --locked --offline --features sqlite --bin hyper-rust-lsp
+cargo build --locked --offline --features sqlite --lib
 ~~~
 
 ## 跨进程复用
 
 宿主按工作区、工作树、规范根与授权代次生成唯一 scope，使用同一 Arc<Budget>。Runtime::new 使用内存。Windows 上启用 sqlite 后可使用 Runtime::open_cached，所有语言共用同一实例。每次启动重新确认并提供当前已保存内容。只把草稿作为 Edit 输入。先停止派发与展示，再调用 try_revoke 撤权。正常结束释放所有运行时和连接引用。禁止从缓存恢复授权或枚举工作区。
 
-$cache 表示已创建、仅当前用户可访问、工程外且本次授权专用的绝对目录。index 使用 cli 工作区，query 使用请求的 workspaceId。scope 不同时使用不同目录。授权变更或异常退出后不要复用原目录。省略 --cache-dir 走内存，或重新授权后使用新私有目录。单次命令仍接收 revision 1。
-
-~~~powershell
-./target/debug/hyper-rust-lsp.exe index --root fixtures/pair/api --cache-dir $cache --cache-stats --json
-./target/debug/hyper-rust-lsp.exe index --root fixtures/pair/api --cache-dir $cache --cache-stats --json
-~~~
-
-预计首次 parses=2，重启 hits=2、parses=0。hits 仅表示磁盘命中。--cache-stats 将统计写入 stderr。命令行输入上限 20,000,000 B，总显式预算 64 MiB，提取预留 32 MiB，数据库额度 100,000,000 B。见 [重启与隔离测试](../tests/persisted.rs)。SQLite 及跨语言缓存由 Core 管理。缓存保留标识符与引用信息，须按私有数据管理。cfg 和显示签名使用源范围，在当前授权文本上还原。
+见 [重启与隔离测试](../tests/persisted.rs)。缓存包含标识符与引用信息，须按私有数据管理。
 
 ## 分批释放已保存源码
 
@@ -38,7 +31,7 @@ $cache 表示已创建、仅当前用户可访问、工程外且本次授权专�
 
 Core 的单文件提取器在一次 syn 解析中生成两段独立可读的事实，调用记录使用名称位置、括号和参数分隔符的字节偏移。导航使用定义、引用、导入和待绑定模块信息，Hosted 使用完整声明、签名、层级与关系端点。v10 增加 trait 形参与 impl 实参的顺序映射。Hosted 在已解析的 trait 路径上核对方法参数及返回值，支持直接替换为基础类型和 impl 类型参数。完全限定的标准 Vec、Box、Option、Result 可逐层核对构造器、参数顺序和替换结果。未证明的嵌套替换、别名、生命周期及常量泛型保留 Partial。旧版 Rust 事实首次使用时需要重提取。v11 隔离显式遮蔽宏的引用。v12 解析 json! 的嵌套对象与数组中的显式 Rust 表达式，字符串键、字符串内容和 null 不作为路径。无法完整解析时保留 Partial，不执行工程宏。v13 记录直接返回不匹配的字节区间和元组长度，首次使用需重新提取。编码 v14 采用四字节小端偏移和两段 JSON，不包含文件正文、完整 AST 或连接对象。可信输入仅限同一注册器产生的进程内事实。正文由宿主和查询输入租约约束。使用 Core install_elastic。working_bytes 为每次冷提取临时工作区的最低预留。根据正文跨度和词法单元估算 syn 工作区，采用两者较大值。该估算可能高估注释和字符串，也不保证覆盖所有分配。先计数两段 JSON，再申请完整输出并直接写入 Core FactWriter。内存模式非驻留导航采用相同的临时工作区预留。全局租约不足时显式返回 BudgetExceeded，不发布前缀。SQLite 写入仍需检查独立磁盘配额，在线可用不代表已持久化。显式租约不包含全部 syn AST、线程栈及瞬时对象，不能等同进程峰值。
 
-Rust 在查询时结合已授权清单、文件集合和配置解析模块歧义。H1 文件事实 v14 延迟绑定模块名、相对路径和 Tauri 证据，支持多包、二进制目标和显式模块路径。查询按当前清单及可达模块绑定，未知 cfg 模块保持全局覆盖不完整。仅在可信目标下，其他文件存在未决模块时，当前文件可独立证明的无条件顶层函数定义仍可直达。须通过唯一局部绑定和条件检查，子模块调用还要求唯一无条件父模块通配导入。缺文件、解析失败和重复挂载仍阻止直达。可信库配置分区使用 neutral-main-v1 标识。src/main.rs 存储不应用库 cfg 的导航投影。实际 Cargo 绑定与投影不一致时（例如自定义库路径指向 src/main.rs 或其他包），保留原解析路径，回退计入 parses。旧分区需冷提取一次。每次查询仍枚举授权文件，组装后释放查询索引。旧 Provider 与 stdio 保留兼容实现，index 和 query 使用共享路径。
+Rust 在查询时结合已授权清单、文件集合和配置解析模块歧义。H1 文件事实 v14 延迟绑定模块名、相对路径和 Tauri 证据，支持多包、二进制目标和显式模块路径。查询按当前清单及可达模块绑定，未知 cfg 模块保持全局覆盖不完整。仅在可信目标下，其他文件存在未决模块时，当前文件可独立证明的无条件顶层函数定义仍可直达。须通过唯一局部绑定和条件检查，子模块调用还要求唯一无条件父模块通配导入。缺文件、解析失败和重复挂载仍阻止直达。可信库配置分区使用 neutral-main-v1 标识。src/main.rs 存储不应用库 cfg 的导航投影。实际 Cargo 绑定与投影不一致时（例如自定义库路径指向 src/main.rs 或其他包），保留原解析路径，回退计入 parses。旧分区需冷提取一次。每次查询仍枚举授权文件，组装后释放查询索引。
 
 Hosted 按宿主实际输入租约遍历可达模块，逐文件合并关系事实。模块发现和关系求解读取相同文件事实。每个绑定至多保留一份有独立租约的关系续页，绑定完整查询范围、版本与代次，末页或释放时归还。预算不足以保留续页时可从文件事实重建。结构翻页仍解码声明。cfg、宏、清单缺口和无法证明的方法签名保守降级，类型别名与泛型替换仍可能少报。
 

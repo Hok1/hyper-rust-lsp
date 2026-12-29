@@ -7,11 +7,11 @@
 |层级|验证内容|验收证据|
 |---|---|---|
 |Core|H1 正常、空、取消、过期、无权限、超预算、部分结果、未知能力；UTF-16、CRLF、分页一致性|带假宿主和假 Provider 的公共测试套件，其他仓可离线复用|
-|语言|同一源码经 Rust 库、CLI JSON、stdio 三条路径比较目标 URI 和范围；缓存冷、热、修改、重启|固定夹具与预期结果，报告错跳、漏查和降级|
+|语言|核对嵌入库目标 URI 和范围，覆盖缓存冷、热、修改、重启|固定夹具与预期结果，报告错跳、漏查和降级|
 |组合|Desktop→Java / Web / Rust；HTTP 双向；相同会话、不同会话、不同 Worktree 和历史 Diff|用户操作到目标行全过程、截图、错误和时序|
 |发布|打包后无网络启动，依赖许可证、校验和、版本、大小、内存、卸载恢复|平台、硬件、基线 SHA、各仓 SHA、锁文件、版本与原始采样|
 
-建议各 Rust 仓提供 cargo fmt --all -- --check、cargo clippy --workspace --all-targets -- -D warnings、cargo test --workspace --locked 和 release 构建。独立语言仓追加 stdio 握手及停机、CLI 输出、离线能力、跨平台压缩包检查。嵌入式配置须单独构建，禁止 CLI 专属依赖意外进入 Desktop。按各平台实际支持矩阵执行。PR 跑快速测试，定时或发布前跑大型真实工程和性能回归；未执行的门禁标记未验证。
+按仓库 README 和 Windows CI 验证格式、Clippy、离线构建、SDK 与 SQLite。未执行项标记未验证。
 
 ## 资源门禁
 
@@ -51,9 +51,8 @@ Windows PoC 使用 Desktop 主线 66d574437 的界面预览和较早 91342be67 �
 
 ## Rust hosted query architecture
 
-Production semantic code obtains workspace inputs through Core handles. The standalone
-process owns initial input collection in main.rs, scan.rs, oneshot.rs and stdio.rs.
-Hosted code may not delegate to those readers, launch project tools, open a database,
+Production semantic code obtains workspace inputs through Core handles.
+Hosted code may not bypass the host, launch project tools, open a database,
 or maintain a shadow persistent index. Windows CI runs tests/architecture.rs on the
 semantic source tree, including new modules, with injected bad examples. This is a
 syntactic boundary check, not a type checker or a sandbox. Review new dependencies,

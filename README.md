@@ -1,8 +1,8 @@
 # hyper-rust-lsp
 
-离线 Rust 导航原型，提供 Rust 库、CLI 和单根 stdio 服务。当前版本 0.1.5。遵循 [H1](docs/contract.md)，已链接 [锁定版本的 Core](docs/CORE_REVISION)。见 [发布和体积测量](docs/release.md)。
+离线 Rust 导航库，遵循 [H1](docs/contract.md)，使用[固定的 Core](docs/CORE_REVISION)。
 
-Windows x64 的 index 和 query 共用 [Core 文件事实](docs/shared-rust.md)。默认内存运行。发布 CLI 不链接 SQLite。显式启用 sqlite 特性的源码构建可通过 --cache-dir 指定工程外的专用私有目录。--cache-stats 在 stderr 输出解析、磁盘命中与租约统计。
+**不兼容变更**　本分支已主动移除独立 CLI、oneshot、stdio 和 serve_stdio。外部进程调用方须迁移到嵌入式 SDK。历史版本不变。宿主通过 [Core 文件事实](docs/shared-rust.md) 管理索引，Windows x64 可启用 sqlite。
 
 ### C2 授权清单
 
@@ -18,30 +18,9 @@ Windows x64 的 index 和 query 共用 [Core 文件事实](docs/shared-rust.md)�
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --offline --locked -- -D warnings
 cargo test --workspace --locked --offline
-cargo build --release --locked --offline --lib --bins --example probe
+cargo build --release --offline --locked --lib --no-default-features --features sqlite
 cargo run --release --locked --offline --example probe
 ~~~
-
-~~~sh
-target/release/hyper-rust-lsp --version
-target/release/hyper-rust-lsp index --root fixtures/pair --json
-target/release/hyper-rust-lsp --stdio
-~~~
-
-stdio 以 Content-Length 帧收发 JSON-RPC 2.0。初始化传本地 file URI 作为 rootUri。支持全文同步、保存后重新读取已知文件、关闭与停机。仅发送可确认的导航结果。协议端到端示例见 [process.rs](tests/process.rs)。
-
-### Windows 上复现跨 crate 跳转
-
-在仓库根目录运行以下 PowerShell，将 [请求](fixtures/request.json) 中的虚拟 URI 换成实际绝对 URI。
-
-~~~powershell
-$q = Get-Content -Raw fixtures/request.json | ConvertFrom-Json
-$q.document.uri = ([uri](Resolve-Path fixtures/pair/app/src/main.rs).Path).AbsoluteUri
-[IO.File]::WriteAllText((Join-Path $PWD 'target/request.json'), ($q | ConvertTo-Json -Depth 8))
-./target/release/hyper-rust-lsp.exe query --root fixtures/pair --request target/request.json --json
-~~~
-
-预期返回 api/src/model.rs 的 Render，UTF-16 零基区间 [0:10, 0:16)。更换 operation 为 implementation 后依次返回 app/src/main.rs 的 A [3:15, 3:16) 和 B [5:15, 5:16)。在 [8:13] 查询 platform 时保留两个条件分支。夹具 app/build.rs 刻意包含 panic，分析器只静态读取文件。
 
 ### 嵌入入口
 
@@ -51,9 +30,7 @@ $q.document.uri = ([uri](Resolve-Path fixtures/pair/app/src/main.rs).Path).Absol
 
 Core 宿主调用 `hyper_rust_lsp::core::create_provider(host, root)`，传入 `Arc<dyn HostServices>` 和以斜杠结尾的规范 file URI。见 [嵌入测试](tests/core.rs)。
 
-独立模式的[可运行示例](examples/probe.rs) 将相对路径与 UTF-8 内容交给 `create_provider(root_uri, workspace_id, files)`。初始 revision 和文档版本为 1。通过 query 或 query_with 查询，后者接受 AtomicBool。apply 写会话覆盖，confirm_save 仅接受宿主确认的磁盘内容，close 撤销指定覆盖，release 回收会话。只允许宿主提供已授权的文件。独立模式跳过符号链接、target、.git、node_modules。旧 create_provider 默认输入预算为 20,000,000 字节，含路径。单次 CLI 扫描另计每文件开销。
-
-独立 stdio 以实际已授权文件和草稿计量，初始化、监听重扫与 didSave 不套用单次 CLI 的 20 MB 限制。保存时分块读取已登记路径，核验完整 UTF-8 后替换基线，保留未关闭的草稿。无法确认的磁盘基线撤下，监听重扫可恢复。输入帧仍限 8,000,000 字节。解析需要完整正文，分块读取不等于进程内存固定。
+库内[可运行示例](examples/probe.rs) 将相对路径与 UTF-8 内容交给 `create_provider(root_uri, workspace_id, files)`。初始 revision 和文档版本为 1。通过 query 或 query_with 查询，后者接受 AtomicBool。apply 写会话覆盖，confirm_save 仅接受宿主确认的磁盘内容，close 撤销指定覆盖，release 回收会话。只允许宿主提供已授权的文件。旧 create_provider 默认输入预算为 20,000,000 字节，含路径。
 
 | 操作 | 当前范围 |
 |---|---|
@@ -64,7 +41,7 @@ Core 宿主调用 `hyper_rust_lsp::core::create_provider(host, root)`，传入 `
 | routes | unsupported |
 
 
-- 同一 Provider 内共享未变化文件的不可变记录。用 `replace_files(revision, files)` 传入宿主确认的整份授权快照，可处理新增、删除、改名和清单变化。关闭前保留会话草稿。stdio 消费客户端 workspace/didChangeWatchedFiles，不创建独立监听器。
+- 同一 Provider 内共享未变化文件的不可变记录。用 `replace_files(revision, files)` 传入宿主确认的整份授权快照，可处理新增、删除、改名和清单变化。关闭前保留会话草稿。
 - `set_features(crate_name, active)` 接受已解析的活动 feature 列表。支持 feature 的 all、any、not 组合。未知平台条件保留歧义。传入库 crate 名，含连字符的包名默认换成下划线。
 - `attach_dependency(owner, alias, root_uri, files)` 仅接收宿主显式提供的授权只读源码。可为显式依赖路径和带 Cargo 清单的标准库源码提供定义及类型声明查找。用 `detach_dependency(owner, alias)` 卸载。依赖不参加普通符号搜索或工作区引用。
 
@@ -72,14 +49,14 @@ Core 宿主调用 `hyper_rust_lsp::core::create_provider(host, root)`，传入 `
 
 - 只分析支持的 Cargo 入口及静态语法。复杂泛型、局部作用域、可见性、同名 crate、通配导入、宏展开和 cfg 组合尚不完整，可能漏查或错跳。未知依赖和解析失败可返回 partial。禁止把小样本命中率外推到真实工程。
 - 不下载依赖，不执行构建脚本、过程宏或目标程序，不启动 rust-analyzer。未授权的依赖和标准库保持离线缺失。当前不会自动解析 sysroot、Cargo.lock 或传递 feature 开关。
-- 未实现持久化。嵌入入口使用 Core 共享输入租约。源码预算不能限制全部堆分配。stdio 支持排队和查询取消，检查点在查询及分页边界，不能中断单文件解析。标准结果只返回精确项。跨页响应在同一快照上先测量字节数，再逐页写入同一帧，不设总条数上限。测量时可取消，发送帧头后会写完该帧。两次遍历会增加大结果查询的 CPU 开销。H1 库支持分页，游标过期须重查第一页。
+- 宿主通过 Core 管理持久化与输入租约。源码租约不代表全部堆分配。
 - [依赖许可清单](docs/dependencies.md) · [MIT](LICENSE)
 
 宿主按文件分批前可使用 [常规单包模块预选](src/bounded.rs)。
 
 ### editor.v1
 
-宿主持有 SharedRust::connect 或 bind 的 Provider 和 Handle，通过 Core Editor::new 与 Editor::run 提交请求。Hover 和 SignatureHelp 只使用 H1 唯一精确目标，按 URI 和声明选区读取同一版本的签名。参数提示按已解析调用中的顶层分隔符计算。显式泛型调用在原签名后显示类型形参与调用点实参的对应关系。占位符、宏类型、生命周期或常量泛型无法完整对应时保留声明并标记 Partial，不推断实际类型。未知 cfg、竞争或未闭合调用不猜签名。宿主展示前检查代次和 revalidate。独立 H1 和 stdio 保留原接口。见 [编辑查询回归](tests/editor.rs)。
+宿主持有 SharedRust::connect 或 bind 的 Provider 和 Handle，通过 Core Editor::new 与 Editor::run 提交请求。Hover 和 SignatureHelp 只使用 H1 唯一精确目标，按 URI 和声明选区读取同一版本的签名。参数提示按已解析调用中的顶层分隔符计算。显式泛型调用在原签名后显示类型形参与调用点实参的对应关系。占位符、宏类型、生命周期或常量泛型无法完整对应时保留声明并标记 Partial，不推断实际类型。未知 cfg、竞争或未闭合调用不猜签名。宿主展示前检查代次和 revalidate。见 [编辑查询回归](tests/editor.rs)。
 
 内置 default 格式化仅调整赋值和调用实参分隔符的水平空白。保留宏体、字符串、换行、尾逗号与选区外文本，不启动 rustfmt。
 
