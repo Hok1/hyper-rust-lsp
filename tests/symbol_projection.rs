@@ -122,3 +122,101 @@ fn symbols_follow_h1_order_across_files_edits_and_unicode() {
     rt.revoke();
     assert!(s.facts(&current, &c).is_err());
 }
+
+#[test]
+fn only_proven_rust_payloads_authorize_symbol_visits() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const MARKER: &str = "rust:symbol-rows:v1";
+    struct Source {
+        bad: bool,
+        denied: AtomicBool,
+    }
+    impl WorkspaceFiles for Source {
+        fn visit(&self, _: &Cancellation, f: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+            f(LIB)
+        }
+        fn trusted_epoch(&self) -> Option<u64> {
+            Some(7)
+        }
+        fn authorized_digest(&self, uri: &str, epoch: u64) -> Result<Option<[u8; 32]>> {
+            if uri != LIB || epoch != 7 || self.denied.load(Ordering::Acquire) {
+                return Err(Error::Denied);
+            }
+            Ok(Some(if self.bad {
+                [
+                    25, 144, 140, 85, 54, 23, 209, 59, 53, 22, 243, 169, 65, 127, 251, 104, 36, 73,
+                    48, 166, 220, 80, 241, 252, 93, 141, 73, 208, 49, 167, 8, 155,
+                ]
+            } else {
+                [
+                    227, 176, 196, 66, 152, 252, 28, 20, 154, 251, 244, 200, 153, 111, 185, 36, 39,
+                    174, 65, 228, 100, 155, 147, 76, 164, 149, 153, 27, 120, 82, 184, 85,
+                ]
+            }))
+        }
+        fn read(&self, _: &str) -> Result<Arc<str>> {
+            panic!("saved payload visit must not read source")
+        }
+    }
+    for bad in [false, true] {
+        let dir = std::env::temp_dir().join(format!("symbol-{}-{bad}", std::process::id()));
+        let host = Arc::new(Source {
+            bad,
+            denied: false.into(),
+        });
+        for seed in [true, false] {
+            let budget = Arc::new(Budget::new(32 << 20));
+            let rt = Runtime::open_managed("W", ROOT, budget, &dir, 3 << 30).unwrap();
+            let rust = SharedRust::install(&rt, ROOT, "demo", 2 << 20).unwrap();
+            let c = Cancellation::default();
+            let s = rt.session("a").unwrap();
+            if seed {
+                rt.apply(&[saved(LIB, if bad { "fn broken(" } else { "" })])
+                    .unwrap();
+                drop(s.facts(&s.view(rust.analysis(), LIB).unwrap(), &c).unwrap());
+                continue;
+            }
+            let h = s.handle_with_files(host.clone());
+            let scope = h
+                .host
+                .prepare_projection("a", rust.analysis(), MARKER, &c)
+                .unwrap();
+            if bad {
+                assert!(scope.is_none());
+                continue;
+            }
+            let scope = scope.expect("valid empty file must be marked");
+            let keys = [MARKER.to_owned()];
+            let q = CandidateQuery {
+                session: "a",
+                analysis: rust.analysis(),
+                revision: h.revision(),
+                proven_keys: Some(&keys),
+            };
+            let mut n = 0;
+            assert!(
+                h.host
+                    .visit_projected(&scope, MARKER, q, &c, &mut |uri, row| {
+                        assert_eq!(uri, LIB);
+                        n += 1;
+                        let Projected::Saved(bytes) = row else {
+                            panic!("unexpected draft")
+                        };
+                        let p = Projection::decode(bytes)?;
+                        assert!(p.locally_complete());
+                        p.visit("", &c, |_, _, _| panic!("empty file cannot yield symbols"))
+                    })
+                    .unwrap()
+            );
+            assert_eq!(n, 1);
+            assert_eq!(rust.parses(), 0);
+            host.denied.store(true, Ordering::Release);
+            assert!(
+                h.host
+                    .visit_projected(&scope, MARKER, q, &c, &mut |_, _| panic!())
+                    .is_err()
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
