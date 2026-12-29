@@ -879,6 +879,38 @@ fn every_reachable_implementation_and_reference_across_pages() {
 }
 
 #[test]
+fn resident_cargo_fallback_obtains_parser_lease_before_parsing() {
+    for (floor, admitted) in [(16 << 20, false), (2 << 20, true)] {
+        let (rt, _, budget) = setup();
+        rt.apply(&[saved("file:///demo/Cargo.toml", "[package]\nname='other'")])
+            .unwrap();
+        let target = hyper_rust_lsp::core::TrustedLibraryTarget {
+            source: "fixture".into(),
+            package: "demo".into(),
+            library: "demo".into(),
+            triple: "x86_64-pc-windows-msvc".into(),
+            target_os: "windows".into(),
+            windows: true,
+            test: false,
+            features: None,
+        };
+        let shared = SharedRust::install_with_targets(&rt, ROOT, "demo", floor, &[target]).unwrap();
+        let (p, h) = shared.connect("a", 65536).unwrap();
+        let before = budget.in_use();
+        let (q, page) = definition(&p, &h, LIB, 0, 21);
+        if admitted {
+            assert_eq!(page.direct(&q).unwrap().name, "go");
+            assert!(budget.peak() >= floor);
+        } else {
+            assert_eq!(page.status, Status::BudgetExceeded);
+            assert!(page.items.is_empty() && !page.complete);
+            assert_eq!(shared.parses(), 0);
+            assert_eq!(budget.in_use(), before);
+        }
+    }
+}
+
+#[test]
 fn library_cfg_does_not_select_binary_branches_or_reparse_main() {
     let (rt, _, _) = setup();
     let main = "file:///demo/src/main.rs";
