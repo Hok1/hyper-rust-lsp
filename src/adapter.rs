@@ -80,7 +80,7 @@ fn empty(q: &Value, status: &str) -> Value {
     json!({"contract":"H1","workspaceId":q["workspaceId"],"sessionId":q["sessionId"],"requestId":q["requestId"],"revision":q["revision"],"items":[],"nextCursor":null,"complete":false,"status":status})
 }
 impl Provider {
-    fn relative(&self, uri: &str) -> Option<String> {
+    pub(super) fn relative(&self, uri: &str) -> Option<String> {
         let raw = uri.strip_prefix(&self.root)?;
         let path = percent_encoding::percent_decode_str(raw)
             .decode_utf8()

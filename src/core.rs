@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex};
 #[cfg(all(windows, feature = "sqlite"))]
 mod ready;
 pub(crate) mod shared;
+#[cfg(all(windows, feature = "sqlite"))]
+pub mod symbols;
 type Paths = std::collections::BTreeSet<String>;
 #[derive(Clone, Copy, Default)]
 struct Plan<'a> {
@@ -54,6 +56,8 @@ struct Binding {
     _lease: Lease,
     engine: Provider,
     continuation: Option<hosted::Continuation>,
+    #[cfg(all(windows, feature = "sqlite"))]
+    catalog_lifetime: Arc<()>,
 }
 
 pub fn create_provider(host: Arc<dyn HostServices>, root: &str) -> Result<RustProvider> {
@@ -407,6 +411,8 @@ impl LanguageProvider for RustProvider {
                 _lease: lease,
                 engine,
                 continuation: None,
+                #[cfg(all(windows, feature = "sqlite"))]
+                catalog_lifetime: Arc::new(()),
             });
         }
         Ok(Handle {
@@ -462,6 +468,10 @@ impl LanguageProvider for RustProvider {
                 }
             } else {
                 b.continuation = None;
+                #[cfg(all(windows, feature = "sqlite"))]
+                {
+                    b.catalog_lifetime = Arc::new(());
+                }
                 b.engine.bind_snapshot(Files::new(), h.revision());
             }
             if self.shared.as_ref().is_none_or(|s| s.owns_session) {

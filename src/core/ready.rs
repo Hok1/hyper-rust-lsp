@@ -37,6 +37,9 @@ pub(super) fn publish(file: &str, part: Option<&Index>, out: &mut FactWriter<'_>
     } else {
         keys.push(GRAPH.into());
     }
+    if super::symbols::proven(part) {
+        keys.push(super::symbols::MARKER.into());
+    }
     out.candidate_keys(&keys)
 }
 
@@ -137,6 +140,21 @@ impl RustProvider {
         c: &Cancellation,
         scope: CandidateScope,
     ) -> Result<bool> {
+        let Some(pending) = self.topology(h, session, c, &scope, |_, pending| Ok(pending))? else {
+            return Ok(false);
+        };
+        *self.scope.lock().map_err(|_| Error::Unavailable)? =
+            Some(Arc::new(Prepared { scope, pending }));
+        Ok(true)
+    }
+    pub(super) fn topology<T>(
+        &self,
+        h: &Handle,
+        session: &str,
+        c: &Cancellation,
+        scope: &CandidateScope,
+        accept: impl FnOnce(&Provider, bool) -> Result<T>,
+    ) -> Result<Option<T>> {
         let conn = self.shared.as_ref().ok_or(Error::Invalid)?;
         let r = Request {
             contract: "H1".into(),
@@ -156,7 +174,7 @@ impl RustProvider {
             h,
             r: &r,
             c,
-            scope: &scope,
+            scope,
             conn,
         };
         let mut graph = Paths::new();
@@ -190,23 +208,21 @@ impl RustProvider {
                 pending: false,
             },
             |engine| {
-                (
-                    !engine.index.incomplete,
-                    conditional
-                        .iter()
-                        .any(|p| engine.index.parts.contains_key(p)),
-                )
+                if engine.index.incomplete {
+                    return Ok(None);
+                }
+                let pending = conditional
+                    .iter()
+                    .any(|p| engine.index.parts.contains_key(p));
+                accept(engine, pending).map(Some)
             },
         );
-        let pending = match checked {
-            Ok((false, _)) | Err(Error::Conflict) => return Ok(false),
-            Err(e) => return Err(e),
-            Ok((true, pending)) => pending,
+        let value = match checked {
+            Err(Error::Conflict) => return Ok(None),
+            other => other??,
         };
         selector.verify()?;
-        *self.scope.lock().map_err(|_| Error::Unavailable)? =
-            Some(Arc::new(Prepared { scope, pending }));
-        Ok(true)
+        Ok(value)
     }
 
     pub(super) fn projected<T>(
