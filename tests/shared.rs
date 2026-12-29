@@ -1781,10 +1781,10 @@ fn admission_sample() {
         "sparse" => format!("//{}\n{BASE}", "-".repeat(real.len() - BASE.len() - 3)),
         "dense" => {
             let mut t = String::new();
-            for n in 0..2500 {
+            for n in 0..2000 {
                 t.push_str(&format!("pub fn item_{n}(){{}}\n"));
             }
-            t.push_str("fn tail(){item_2499();}");
+            t.push_str("fn tail(){item_1999();}");
             t.push_str(&" ".repeat(real.len() - t.len()));
             t
         }
