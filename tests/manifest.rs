@@ -1393,7 +1393,3 @@ fn prepared_scope_excludes_unrelated_siblings() {
         "preindexed and epoch-bound full path cannot claim Ready: {failures:?}"
     );
 }
-
-#[cfg(all(windows, feature = "sqlite"))]
-#[path = "support/symbol_projection.rs"]
-mod symbol_projection;
