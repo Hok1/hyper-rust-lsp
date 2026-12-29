@@ -99,7 +99,7 @@ impl SharedRust {
         };
         #[cfg(all(windows, feature = "symbol-preview"))]
         let spec = Analysis {
-            config: format!("{}:symbol-preview-2", spec.config),
+            config: format!("{}:symbol-section-1", spec.config),
             ..spec
         };
         let parses = Arc::new(AtomicUsize::new(0));
@@ -248,8 +248,6 @@ impl Connection {
         bytes: &[u8],
         projection: impl for<'a> FnOnce(&'a [u8], &'a [u8]) -> &'a [u8],
     ) -> Result<T> {
-        #[cfg(all(windows, feature = "symbol-preview"))]
-        let bytes = super::symbols::Projection::decode(bytes)?.original;
         let (header, payload) = bytes.split_at_checked(4).ok_or(Error::Invalid)?;
         let boundary = u32::from_le_bytes(header.try_into().map_err(|_| Error::Invalid)?) as usize;
         let (nav, hosted) = payload

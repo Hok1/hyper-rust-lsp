@@ -8,7 +8,6 @@ const MAGIC: &[u8; 4] = b"RSY1";
 pub struct Projection<'a> {
     rows: &'a [u8],
     complete: bool,
-    pub(crate) original: &'a [u8],
 }
 
 fn take<'a>(bytes: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
@@ -27,31 +26,16 @@ fn string<'a>(bytes: &mut &'a [u8]) -> Result<&'a str> {
 }
 impl<'a> Projection<'a> {
     pub fn decode(bytes: &'a [u8]) -> Result<Self> {
-        let body = bytes.strip_suffix(MAGIC).ok_or(Error::Invalid)?;
-        let (data, footer) = body
-            .split_at_checked(body.len().checked_sub(8).ok_or(Error::Invalid)?)
-            .ok_or(Error::Invalid)?;
-        let (original, mut rows) = data
-            .split_at_checked(
-                usize::try_from(u64::from_le_bytes(
-                    footer.try_into().map_err(|_| Error::Invalid)?,
-                ))
-                .map_err(|_| Error::Invalid)?,
-            )
-            .ok_or(Error::Invalid)?;
+        let mut rows = bytes.strip_suffix(MAGIC).ok_or(Error::Invalid)?;
         let complete = match take(&mut rows, 1)? {
             [1] => true,
             [0] => false,
             _ => return Err(Error::Invalid),
         };
-        Ok(Self {
-            rows,
-            complete,
-            original,
-        })
+        Ok(Self { rows, complete })
     }
     pub fn encoded_len(&self) -> usize {
-        self.rows.len() + 13
+        self.rows.len() + 5
     }
     pub fn locally_complete(&self) -> bool {
         self.complete
@@ -98,14 +82,16 @@ impl<'a> Projection<'a> {
 }
 
 // The seal only covers the file-local H1 rows. It never certifies Cargo reachability.
-pub(super) const MARKER: &str = "rust:symbol-rows:v1";
+pub(super) const MARKER: &str = "rust:local-declaration-section:v1";
+// Pending children are a topology issue, carried as Partial by the graph proof.
+// This marker covers only the exact file-local list of H1 declaration spans.
 pub(super) fn proven(leaf: Option<&Index>) -> bool {
-    leaf.is_some_and(|p| !p.incomplete && !p.pending_modules && !p.missing_dependencies)
+    leaf.is_some_and(|p| !p.incomplete && !p.missing_dependencies)
 }
 
 pub(super) fn encode(
     out: &mut impl Write,
-    original: usize,
+
     text: &str,
     leaf: Option<&Index>,
     c: &Cancellation,
@@ -157,6 +143,195 @@ pub(super) fn encode(
             out.write_all(s.as_bytes())?;
         }
     }
-    out.write_all(&(original as u64).to_le_bytes())?;
+
     out.write_all(MAGIC)
+}
+use super::RustProvider;
+use hyper_lsp_core::{
+    Confidence, Handle, Item, Lease,
+    shared::{Analysis, CandidateQuery, CandidateScope, Projected, ProjectionRole},
+};
+
+pub struct Catalog<'a> {
+    h: &'a Handle,
+    session: &'a str,
+    spec: &'a Analysis,
+    revision: u64,
+    scope: CandidateScope,
+    partial: bool,
+}
+impl RustProvider {
+    /// Scoped to one clean binding. No draft rebind: changed topology needs fresh proof.
+    pub fn symbol_catalog<'a>(
+        &'a self,
+        h: &'a Handle,
+        session: &'a str,
+        c: &Cancellation,
+    ) -> Result<Option<Catalog<'a>>> {
+        if !self.owns(h) {
+            return Err(Error::Denied);
+        }
+        let spec = &self.shared.as_ref().ok_or(Error::Invalid)?.spec;
+        let revision = h.revision();
+        let Some(proof) = h.prepare_candidates(session, spec, c)? else {
+            return Ok(None);
+        };
+        let checked = self.topology(h, session, c, &proof, |engine, pending| {
+            let mut expected = engine.index.parts.keys();
+            let scope = h.prepare_section(session, spec, MARKER, c, &mut |uri, _| {
+                let Some(path) = engine.relative(uri) else {
+                    return Ok(ProjectionRole::Unknown);
+                };
+                // Only files admitted to this exact Cargo model are classified. A manifest
+                // was consumed by Cargo resolution; unreachable files cannot contribute.
+                if !engine.index.parts.contains_key(&path) {
+                    return Ok(ProjectionRole::VerifiedContext);
+                }
+                if expected.next() != Some(&path) {
+                    return Ok(ProjectionRole::Unknown);
+                }
+                let part = &engine.index.parts[&path];
+                if !part.filename.is_empty()
+                    && part.configured_target
+                        != super::shared::library_projection(&path, &engine.features)
+                {
+                    return Ok(ProjectionRole::Unknown);
+                }
+                Ok(ProjectionRole::Member)
+            })?;
+            if expected.next().is_some() {
+                return Ok(None);
+            }
+            Ok(scope.map(|scope| Catalog {
+                h,
+                session,
+                spec,
+                revision,
+                scope,
+                partial: pending || !engine.is_complete(),
+            }))
+        });
+        match checked {
+            Err(Error::BudgetExceeded | Error::Unavailable) => Ok(None),
+            other => Ok(other?.flatten()),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Exhausted {
+    pub total: usize,
+    pub partial: bool,
+    pub sections: usize,
+    pub bytes: usize,
+}
+impl Catalog<'_> {
+    /// Results are provisional until exhausted. On any error invalidate the stream.
+    /// Each callback borrows a page. No opaque cursor is reusable with another query.
+    pub fn stream(
+        &self,
+        term: &str,
+        limit: usize,
+        c: &Cancellation,
+        mut deliver: impl FnMut(&[Item], bool) -> Result<()>,
+    ) -> Result<Exhausted> {
+        if limit == 0 {
+            return Err(Error::Invalid);
+        }
+        let keys = [MARKER.to_owned()];
+        let query = CandidateQuery {
+            session: self.session,
+            revision: self.revision,
+            analysis: self.spec,
+            proven_keys: Some(&keys),
+        };
+        let mut plan = self
+            .h
+            .plan_projection(&self.scope, MARKER, query, c)?
+            .ok_or(Error::Unavailable)?;
+        let verify = || -> Result<()> {
+            // No-key planning validates this sealed binding without visiting any payload.
+            self.h.plan_projection(
+                &self.scope,
+                MARKER,
+                CandidateQuery {
+                    proven_keys: None,
+                    ..query
+                },
+                c,
+            )?;
+            if c.cancelled() {
+                return Err(Error::Cancelled);
+            }
+            if self.h.revision() != self.revision {
+                return Err(Error::Stale);
+            }
+            Ok(())
+        };
+        let _page = self
+            .h
+            .reserve(limit.saturating_mul(size_of::<Item>() + size_of::<Lease>()))?;
+        let mut page = Vec::with_capacity(limit);
+        let mut leases = Vec::with_capacity(limit);
+        let mut summary = Exhausted {
+            total: 0,
+            partial: self.partial,
+            sections: 0,
+            bytes: 0,
+        };
+        let needle = term.to_lowercase();
+        loop {
+            let mut staged = None;
+            if !self
+                .h
+                .next_section(&self.scope, &mut plan, c, &mut |uri, row| {
+                    let Projected::Saved(data) = row else {
+                        return Err(Error::Stale);
+                    };
+                    let charge = self.h.reserve(uri.len().saturating_add(data.len()))?;
+                    staged = Some((uri.to_owned(), data.to_vec(), charge));
+                    Ok(())
+                })?
+            {
+                break;
+            }
+            let (uri, bytes, _lease) = staged.ok_or(Error::Invalid)?;
+            summary.sections += 1;
+            summary.bytes += bytes.len();
+            let projection = Projection::decode(&bytes)?;
+            if !projection.locally_complete() {
+                return Err(Error::Unavailable);
+            }
+            projection.visit(&needle, c, |name, kind, range| {
+                leases.push(self.h.reserve(uri.len() + kind.len() + name.len() + 4)?);
+                page.push(Item {
+                    uri: uri.clone(),
+                    range,
+                    name: name.into(),
+                    kind: kind.into(),
+                    confidence: Confidence::Exact,
+                    provider_id: "rust".into(),
+                    detail: None,
+                    symbol_id: None,
+                    reason: None,
+                    parent_symbol_id: None,
+                });
+                summary.total += 1;
+                if page.len() == limit {
+                    verify()?;
+                    deliver(&page, self.partial)?;
+                    verify()?;
+                    page.clear();
+                    leases.clear();
+                }
+                Ok(())
+            })?;
+        }
+        verify()?;
+        if !page.is_empty() || summary.total == 0 {
+            deliver(&page, self.partial)?;
+            verify()?;
+        }
+        Ok(summary)
+    }
 }

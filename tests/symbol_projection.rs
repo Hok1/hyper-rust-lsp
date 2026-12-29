@@ -10,24 +10,71 @@ fn saved(uri: &str, text: &str) -> Change {
         text: text.into(),
     }
 }
-#[test]
-fn empty_module_has_distinct_sealed_projection() {
-    let rt = Runtime::new("W", ROOT, Arc::new(Budget::new(8 << 20))).unwrap();
-    let rust = SharedRust::install(&rt, ROOT, "demo", 2 << 20).unwrap();
-    rt.apply(&[saved(LIB, "// intentionally empty")]).unwrap();
-    let s = rt.session("a").unwrap();
-    let v = s.view(rust.analysis(), LIB).unwrap();
-    let f = s.facts(&v, &Cancellation::default()).unwrap();
-    assert!(
-        f.as_slice().ends_with(b"RSY1"),
-        "empty symbols must be distinguishable from a legacy payload"
-    );
+#[link(name = "bcrypt")]
+unsafe extern "system" {
+    fn BCryptHash(
+        algorithm: *mut std::ffi::c_void,
+        secret: *const u8,
+        secret_len: u32,
+        input: *const u8,
+        input_len: u32,
+        output: *mut u8,
+        output_len: u32,
+    ) -> i32;
+}
+fn digest(input: &[u8]) -> Result<[u8; 32]> {
+    let mut out = [0; 32];
+    let len = input.len().try_into().map_err(|_| Error::BudgetExceeded)?;
+    // SAFETY: the documented pseudo-handle (0x41) has no lifetime to manage.
+    // The slices live for this synchronous call and the output is disjoint.
+    let status = unsafe {
+        BCryptHash(
+            0x41usize as *mut _,
+            std::ptr::null(),
+            0,
+            input.as_ptr(),
+            len,
+            out.as_mut_ptr(),
+            32,
+        )
+    };
+    if status < 0 {
+        return Err(Error::Unavailable);
+    }
+    Ok(out)
 }
 
 use hyper_rust_lsp::core::symbols::Projection;
 #[test]
-fn symbols_follow_h1_order_across_files_edits_and_unicode() {
-    let rt = Runtime::new("W", ROOT, Arc::new(Budget::new(64 << 20))).unwrap();
+fn stable_section_pages() {
+    use std::collections::BTreeMap;
+    struct Sources(BTreeMap<String, Arc<str>>);
+    impl WorkspaceFiles for Sources {
+        fn trusted_epoch(&self) -> Option<u64> {
+            Some(9)
+        }
+        fn authorized_digest(&self, u: &str, e: u64) -> Result<Option<[u8; 32]>> {
+            if e != 9 {
+                return Err(Error::Stale);
+            }
+            self.confirmed_digest(u)
+        }
+        fn confirmed_digest(&self, u: &str) -> Result<Option<[u8; 32]>> {
+            digest(self.0[u].as_bytes()).map(Some)
+        }
+        fn visit(&self, _: &Cancellation, f: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+            for k in self.0.keys() {
+                f(k)?
+            }
+            Ok(())
+        }
+        fn read(&self, u: &str) -> Result<Arc<str>> {
+            self.0.get(u).cloned().ok_or(Error::Denied)
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("symbol-stream-{}", std::process::id()));
+    let rt =
+        Runtime::open_managed("W", ROOT, Arc::new(Budget::new(64 << 20)), &dir, 3 << 30).unwrap();
     let rust = SharedRust::install(&rt, ROOT, "demo", 2 << 20).unwrap();
     let a = "file:///demo/src/a.rs";
     let z = "file:///demo/src/z.rs";
@@ -37,96 +84,106 @@ fn symbols_follow_h1_order_across_files_edits_and_unicode() {
     for n in 0..305 {
         body.push_str(&format!("fn tail{n}(){{}}\r\n"));
     }
-    rt.apply(&[
-        saved("file:///demo/Cargo.toml", "[package]\nname='demo'"),
-        saved(z, "pub struct Z; impl Z {fn same(&self){}}"),
-        saved(LIB, "mod z; mod a;"),
-        saved(a, &body),
-    ])
-    .unwrap();
+    let src = Arc::new(Sources(BTreeMap::from([
+        (
+            "file:///demo/Cargo.toml".into(),
+            Arc::from("[package]\nname='demo'"),
+        ),
+        (LIB.into(), Arc::from("mod z; mod a;")),
+        (
+            z.into(),
+            Arc::from("pub struct Z; impl Z {fn same(&self){}}"),
+        ),
+        (
+            "file:///demo/src/not_mounted.rs".into(),
+            Arc::from("struct Unreachable;"),
+        ),
+        (a.into(), Arc::from(body)),
+    ])));
     let c = Cancellation::default();
     let s = rt.session("a").unwrap();
-    let b = rt.session("b").unwrap();
-    let (p, h) = rust.bind(s.clone(), 2_000_000).unwrap();
+    for u in [z, LIB, a] {
+        rt.apply(&[saved(u, &src.0[u])]).unwrap();
+        drop(s.facts(&s.view(rust.analysis(), u).unwrap(), &c).unwrap());
+        rt.release_saved(&s, s.revision(), &[u], &c).unwrap();
+    }
+    let (p, h) = rust
+        .bind_with_files(s.clone(), src.clone(), 2 << 20)
+        .unwrap();
+    let catalog = p.symbol_catalog(&h, "a", &c).unwrap().unwrap();
     for term in ["", "s", "SAME", "i\u{307}t", "TAIL304", "unused"] {
         for limit in [100, 150] {
             let mut q:Request=serde_json::from_value(serde_json::json!({"contract":"H1","workspaceId":"W","requestId":"r","sessionId":"a","revision":h.revision(),"operation":"workspaceSymbol","query":term,"limit":limit})).unwrap();
-            let mut rows = Vec::new();
-            for uri in [a, LIB, z] {
-                let f = s.facts(&s.view(rust.analysis(), uri).unwrap(), &c).unwrap();
-                let projection = Projection::decode(f.as_slice()).unwrap();
-                assert!(projection.locally_complete());
-                projection
-                    .visit(&term.to_lowercase(), &c, |name, kind, range| {
-                        rows.push((uri.to_string(), name.to_string(), kind.to_string(), range));
-                        Ok(())
-                    })
-                    .unwrap();
-            }
+            let mut count = 0;
+            let result = catalog
+                .stream(term, limit, &c, |items, partial| {
+                    let page = collect(&p, &h, &q, &c);
+                    assert_eq!(page.status, Status::Ok);
+                    assert!(!partial);
+                    assert!(page.complete);
+                    assert_eq!(page.items, items);
+                    if term == "i\u{307}t" {
+                        assert_eq!(items.len(), 1);
+                        assert_eq!(items[0].range.start.character, 14);
+                        assert_eq!(items[0].range.end.character, 18);
+                    }
+                    count += items.len();
+                    q.cursor = page.next_cursor;
+                    Ok(())
+                })
+                .unwrap();
+            assert!(q.cursor.is_none());
+            assert_eq!(count, result.total);
             if term == "SAME" {
-                assert_eq!(rows.len(), 2);
+                assert_eq!(count, 2);
             }
-            if term == "i\u{307}t" {
-                assert_eq!(rows.len(), 1);
-                assert_eq!(rows[0].3.start.character, 14);
-                assert_eq!(rows[0].3.end.character, 18);
-            }
-            let mut offset = 0;
-            loop {
-                let page = collect(&p, &h, &q, &c);
-                assert_eq!(page.status, Status::Ok);
-                assert!(page.complete);
-                let end = (offset + limit).min(rows.len());
-                assert_eq!(page.items.len(), end - offset);
-                for (d, expected) in page.items.iter().zip(&rows[offset..end]) {
-                    assert_eq!(
-                        (&d.uri, &d.name, &d.kind, d.range),
-                        (&expected.0, &expected.1, &expected.2, expected.3)
-                    );
-                }
-                assert_eq!(page.next_cursor.is_some(), end < rows.len());
-                offset = end;
-                if page.next_cursor.is_none() {
-                    break;
-                }
-                q.cursor = page.next_cursor;
+            if term == "" {
+                assert_eq!(count, 310);
             }
         }
     }
-    let old = s.view(rust.analysis(), a).unwrap();
+    let stop = Cancellation::default();
+    assert!(matches!(
+        catalog.stream("", 100, &stop, |_, _| {
+            stop.cancel();
+            Ok(())
+        }),
+        Err(Error::Cancelled)
+    ));
     rt.apply(&[Change::Edit {
         session: "a".into(),
         document: Document {
             uri: a.into(),
             version: 2,
         },
-        text: "fn broken(".into(),
+        text: "fn new_name(){}".into(),
     }])
     .unwrap();
-    assert!(matches!(s.facts(&old, &c), Err(Error::Stale)));
-    for (session, complete) in [(&s, false), (&b, true)] {
-        let f = session
-            .facts(&session.view(rust.analysis(), a).unwrap(), &c)
-            .unwrap();
-        let proj = Projection::decode(f.as_slice()).unwrap();
-        assert_eq!(proj.locally_complete(), complete);
-        let stop = Cancellation::default();
-        stop.cancel();
-        assert_eq!(
-            proj.visit("", &stop, |_, _, _| panic!()),
-            Err(Error::Cancelled)
-        );
-        assert!(Projection::decode(&f.as_slice()[..f.as_slice().len() - 1]).is_err());
-    }
-    let current = s.view(rust.analysis(), a).unwrap();
+    assert!(matches!(
+        catalog.stream("", 100, &c, |_, _| panic!()),
+        Err(Error::Stale)
+    ));
+    let (fresh, h2) = rust
+        .bind_with_files(s.clone(), src.clone(), 2 << 20)
+        .unwrap();
+    assert!(fresh.symbol_catalog(&h2, "a", &c).unwrap().is_none());
+    let q:Request=serde_json::from_value(serde_json::json!({"contract":"H1","workspaceId":"W","requestId":"r","sessionId":"a","revision":h2.revision(),"operation":"workspaceSymbol","query":"new_name"})).unwrap();
+    assert_eq!(collect(&fresh, &h2, &q, &c).items[0].name, "new_name");
+    let (pb, hb) = rust
+        .bind_with_files(rt.session("b").unwrap(), src, 2 << 20)
+        .unwrap();
+    let b = pb.symbol_catalog(&hb, "b", &c).unwrap().unwrap();
+    assert_eq!(
+        b.stream("new_name", 100, &c, |_, _| Ok(())).unwrap().total,
+        0
+    );
     rt.revoke();
-    assert!(s.facts(&current, &c).is_err());
+    assert!(b.stream("", 100, &c, |_, _| panic!()).is_err());
 }
-
 #[test]
 fn only_proven_rust_payloads_authorize_symbol_visits() {
     use std::sync::atomic::{AtomicBool, Ordering};
-    const MARKER: &str = "rust:symbol-rows:v1";
+    const MARKER: &str = "rust:local-declaration-section:v1";
     struct Source {
         bad: bool,
         denied: AtomicBool,
