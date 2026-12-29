@@ -95,7 +95,7 @@ dependencies = [
 [[package]]
 name = "hyper-lsp-core"
 version = "0.1.4"
-source = "git+https://github.com/Hok1/hyper-lsp-core?rev=681feb2456226bc662d0d20cd92365472fd4ef07#681feb2456226bc662d0d20cd92365472fd4ef07"
+source = "git+https://github.com/Hok1/hyper-lsp-core?rev=855a7ba1745aaf7f5a92cde8c2e2c03a709a0fff#855a7ba1745aaf7f5a92cde8c2e2c03a709a0fff"
 dependencies = [
  "rusqlite",
  "serde",
