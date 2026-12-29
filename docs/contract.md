@@ -1,8 +1,8 @@
 # H1 公共接口与运行约定
 
-这是并行开发的草案。冻结后唯一权威副本在 Hok1/hyper-lsp-core，其他仓按 SHA 引用。参考 [LSP 3.17](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/)。H1 为库与 CLI 的内部数据格式，不把自定义字段当成标准 LSP。
+这是并行开发的草案。冻结后唯一权威副本在 Hok1/hyper-lsp-core，其他仓按 SHA 引用。参考 [LSP 3.17](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/)。H1 为嵌入库 的内部数据格式，不把自定义字段当成标准 LSP。
 
-## 1. 库、进程与宿主
+## 1. 库与宿主
 
 - 各语言库暴露 create_provider，输入为 Core 的 HostServices 和只读配置，返回实现 LanguageProvider 的实例。共享 Core 运行时、缓存限额和线程池由宿主注入。不得在库加载时扫描磁盘、启动进程或创建线程池。
 - Core 在 G0 固定以下接口的真实 Rust 签名和错误类型。下表规定最少信息和行为，各仓不可自行定义第二套跨仓 ABI。
@@ -16,21 +16,12 @@
 |release|会话或工作区句柄、原因|释放覆盖层、任务和租约。最后一个使用者离开后回收缓存|
 |HostServices|读文件快照、列举范围、订阅变更、逻辑索引、申请内存、进度与日志|由 Core 规定接口，Desktop 实现权限和宿主适配；语言仓只持有受限句柄|
 
-入口统一为包名对应的可执行文件。以下为 G0 要实现的命令，不代表已安装。
-
-~~~sh
-hyper-java-lsp --stdio
-hyper-java-lsp --version
-hyper-java-lsp index --root ./sample --json
-hyper-java-lsp query --root ./sample --request request.json --json
-~~~
-
-进程模式走 JSON-RPC 2.0、Content-Length 帧，stdout 仅协议或 CLI JSON，日志走 stderr。CLI 有效空结果仍成功；参数错误、内部失败、预算中止返回非零和可机读错误。离线为默认，不主动运行 Maven、npm、Python、Cargo、构建脚本或用户代码。
+离线为默认，不主动运行 Maven、npm、Python、Cargo、构建脚本或用户代码。
 
 ## 2. 坐标、身份、隔离
 
 - 工作区身份由宿主基于规范化真实根、Worktree 及环境配置产生。单独的分支名、项目展示名、会话名不能作为缓存键。workspaceId 不能替代权限验证。
-- 文档使用绝对 URI，路径按 URI 编码。行与列均从 0 开始，character 为 UTF-16 码元数，区间左闭右开。Tree-sitter 字节列由语言适配层转换。CLI 请求与库一致，UI 行号展示加 1。LSP 协商其他编码时由协议适配层转换。测试中文、非 BMP、CRLF、空行、空格与 Windows 盘符。
+- 文档使用绝对 URI，路径按 URI 编码。行与列均从 0 开始，character 为 UTF-16 码元数，区间左闭右开。Tree-sitter 字节列由语言适配层转换。UI 行号展示加 1。LSP 协商其他编码时由协议适配层转换。测试中文、非 BMP、CRLF、空行、空格与 Windows 盘符。
 - requestId 在宿主内唯一；revision 为已提交工作区快照序号；documentVersion 为当前会话覆盖层版本。结果原样回传这些身份。跨会话不共享未保存文本。取消、切换根或版本变化后丢弃旧页，必要时重新查询。
 - 磁盘基础索引按工作区独立。不可变语法结果可按内容摘要、语言、解析器及配置版本复用。模块关系、相对路径、路由与引用结果按工作区重新绑定。缓存放应用数据目录，不能写入被分析项目。
 - 默认拒绝越界路径及符号链接逃逸。JDK、依赖与虚拟文档只通过权限受控的只读目标打开，不加入普通搜索、工作区引用或跨语言聚合。

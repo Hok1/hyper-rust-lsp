@@ -2,7 +2,7 @@
 
 ## Desktop 绑定
 
-同一个具体 RustProvider 同时实现 LanguageProvider 和 HostedProvider。用原 attach 获得句柄，把该实例作为扩展引用。不要从 dyn LanguageProvider 反向转换。保留原 H1、CLI、stdio 及无扩展回退。可运行调用见 [tests/hosted.rs](../tests/hosted.rs)。
+同一个具体 RustProvider 同时实现 LanguageProvider 和 HostedProvider。用原 attach 获得句柄，把该实例作为扩展引用。不要从 dyn LanguageProvider 反向转换。保留原 H1 及无扩展回退。可运行调用见 [tests/hosted.rs](../tests/hosted.rs)。
 
 ~~~rust
 let view = hyper_lsp_core::hosted::Hosted::new(&handle, session, &generation, Some(&provider));

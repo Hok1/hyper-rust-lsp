@@ -69,12 +69,6 @@ fn hosted_semantics_use_host_io() {
                 .to_str()
                 .unwrap()
                 .replace('\\', "/");
-            if matches!(
-                rel.as_str(),
-                "main.rs" | "oneshot.rs" | "stdio.rs" | "scan.rs"
-            ) {
-                continue;
-            }
             let bad = violations(&std::fs::read_to_string(&path).unwrap());
             assert!(bad.is_empty(), "{rel}: {bad:?}");
             checked.insert(rel);
