@@ -99,7 +99,7 @@ impl SharedRust {
         };
         #[cfg(all(windows, feature = "symbol-preview"))]
         let spec = Analysis {
-            config: format!("{}:symbol-preview-1", spec.config),
+            config: format!("{}:symbol-preview-2", spec.config),
             ..spec
         };
         let parses = Arc::new(AtomicUsize::new(0));

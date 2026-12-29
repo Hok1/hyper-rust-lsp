@@ -37,6 +37,10 @@ pub(super) fn publish(file: &str, part: Option<&Index>, out: &mut FactWriter<'_>
     } else {
         keys.push(GRAPH.into());
     }
+    #[cfg(feature = "symbol-preview")]
+    if super::symbols::proven(part) {
+        keys.push(super::symbols::MARKER.into());
+    }
     out.candidate_keys(&keys)
 }
 

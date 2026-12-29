@@ -13,3 +13,6 @@ jobs:
           persist-credentials: false
       - run: rustup update stable --no-self-update
       - run: cargo +stable test --locked --features symbol-preview --test symbol_projection -- --nocapture
+      - run: rustup component add clippy --toolchain stable
+      - run: cargo +stable clippy --locked --offline --features symbol-preview --test symbol_projection -- -D warnings
+      - run: cargo +stable test --locked --offline --features symbol-preview --test shared --test manifest -- --test-threads=1

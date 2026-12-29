@@ -97,6 +97,12 @@ impl<'a> Projection<'a> {
     }
 }
 
+// The seal only covers the file-local H1 rows. It never certifies Cargo reachability.
+pub(super) const MARKER: &str = "rust:symbol-rows:v1";
+pub(super) fn proven(leaf: Option<&Index>) -> bool {
+    leaf.is_some_and(|p| !p.incomplete && !p.pending_modules && !p.missing_dependencies)
+}
+
 pub(super) fn encode(
     out: &mut impl Write,
     original: usize,
@@ -109,8 +115,7 @@ pub(super) fn encode(
             .map(u32::to_le_bytes)
             .map_err(|_| std::io::ErrorKind::InvalidData)
     };
-    let complete =
-        leaf.is_some_and(|p| !p.incomplete && !p.pending_modules && !p.missing_dependencies);
+    let complete = proven(leaf);
     out.write_all(&[u8::from(complete)])?;
     let (mut offset, mut line, mut col) = (0, 0, 0);
     for d in leaf.into_iter().flat_map(|p| &p.defs) {

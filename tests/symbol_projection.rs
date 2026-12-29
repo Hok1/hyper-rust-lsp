@@ -164,6 +164,30 @@ fn only_proven_rust_payloads_authorize_symbol_visits() {
             bad,
             denied: false.into(),
         });
+        // A prior v24 analysis row with no projection may not authorize this configuration.
+        {
+            let rt =
+                Runtime::open_managed("W", ROOT, Arc::new(Budget::new(32 << 20)), &dir, 3 << 30)
+                    .unwrap();
+            let old = Analysis {
+                provider: "rust".into(),
+                version: 24,
+                config: serde_json::json!(["W", ROOT, "demo", null, "scope-v1"]).to_string(),
+            };
+            rt.install(old.clone(), 4096, |_, _, _| {
+                Ok(vec![
+                    8, 0, 0, 0, b'n', b'u', b'l', b'l', b'n', b'u', b'l', b'l',
+                ])
+            })
+            .unwrap();
+            rt.apply(&[saved(LIB, if bad { "fn broken(" } else { "" })])
+                .unwrap();
+            let s = rt.session("legacy").unwrap();
+            drop(
+                s.facts(&s.view(&old, LIB).unwrap(), &Cancellation::default())
+                    .unwrap(),
+            );
+        }
         for seed in [true, false] {
             let budget = Arc::new(Budget::new(32 << 20));
             let rt = Runtime::open_managed("W", ROOT, budget, &dir, 3 << 30).unwrap();
@@ -171,9 +195,18 @@ fn only_proven_rust_payloads_authorize_symbol_visits() {
             let c = Cancellation::default();
             let s = rt.session("a").unwrap();
             if seed {
+                let prior = s.handle_with_files(host.clone());
+                assert!(
+                    prior
+                        .host
+                        .prepare_projection("a", rust.analysis(), MARKER, &c)
+                        .unwrap()
+                        .is_none()
+                );
                 rt.apply(&[saved(LIB, if bad { "fn broken(" } else { "" })])
                     .unwrap();
                 drop(s.facts(&s.view(rust.analysis(), LIB).unwrap(), &c).unwrap());
+                assert_eq!(rust.parses(), 1);
                 continue;
             }
             let h = s.handle_with_files(host.clone());
