@@ -16,6 +16,7 @@ fn local(path: &str) -> bool {
         }
     }
 }
+const LINKS: &str = "rust:links";
 const GRAPH: &str = "rust:graph";
 
 pub(super) fn publish(
@@ -28,6 +29,7 @@ pub(super) fn publish(
     // outside its own module. Unknown syntax must participate in every plan.
     let _lease = out.scratch(file.len().saturating_mul(2).saturating_add(128))?;
     let mut keys = vec![format!("source:{file}")];
+    let _usage;
     if let Some(i) = part
         && !i.incomplete
         && i.relations().children.is_empty()
@@ -36,6 +38,42 @@ pub(super) fn publish(
         && let Some(name) = crate::terminal_name(file)
     {
         keys.push(format!("module:{name}"));
+        // Imports, visibility, cfg, fields and implementors may affect another
+        // module regardless of spelling. Keep their full semantic contribution.
+        let rel = i.relations();
+        if !rel.implementations.is_empty()
+            || !rel.aliases.is_empty()
+            || !rel.globs.is_empty()
+            || !rel.private.is_empty()
+            || !rel.conditional.is_empty()
+            || !rel.uncertain_imports.is_empty()
+            || !i.fields.external.is_empty()
+            || !i.fields.uses.is_empty()
+            || i.pending_modules
+        {
+            keys.push(LINKS.into());
+        } else {
+            // Binding @module|path and qualifying relative paths preserve the
+            // final identifier. Candidate keys never certify reference identity.
+            let terms = i.refs.names.iter().map(|path| {
+                let tail = path.split_once('|').map_or(path.as_ref(), |(_, tail)| tail);
+                tail.rsplit("::").next().unwrap()
+            });
+            let bytes = terms.clone().fold(0usize, |sum, term| {
+                sum.saturating_add(size_of::<String>() + "use:".len() + term.len())
+            });
+            if bytes != 0 {
+                _usage = out.scratch(bytes)?;
+                keys.try_reserve_exact(i.refs.names.len())
+                    .map_err(|_| Error::BudgetExceeded)?;
+                for term in terms {
+                    if c.cancelled() {
+                        return Err(Error::Cancelled);
+                    }
+                    keys.push(format!("use:{term}"));
+                }
+            }
+        }
         if i.pending_modules {
             keys.push("rust:pending".into());
         }
@@ -278,6 +316,12 @@ impl RustProvider {
             .decode_utf8()
             .map_err(|_| Error::Invalid)?;
         let mut keys = Paths::from([GRAPH.into(), format!("source:{file}")]);
+        if matches!(
+            r.operation,
+            Operation::References | Operation::Implementation
+        ) {
+            keys.insert(LINKS.into());
+        }
         let mut paths = Paths::new();
         let mut leases = Vec::new();
         selector.select(
@@ -346,6 +390,24 @@ impl RustProvider {
                             }
                             for d in part.defs.iter().filter(|d| (d.start..d.end).contains(&at)) {
                                 index.resolve_observing(d.path.clone(), &mut need);
+                            }
+                        }
+                    }
+                    if r.operation == Operation::References
+                        && let Some(text) = index
+                            .parts
+                            .get(file.as_ref())
+                            .and_then(|p| p.source.as_deref())
+                        && let Some(pos) = r.position
+                        && let Some(at) = index.offset_at(&file, text, &serde_json::json!(pos))
+                    {
+                        // Mirror Index::matches: a matching use ends in the target
+                        // name or is a whole-path alias. Re-evaluate after glob expansion.
+                        let targets = index.paths_at(&file, at);
+                        for path in targets.iter().chain(index.relations().aliases.keys()) {
+                            let key = format!("use:{}", path.rsplit("::").next().unwrap());
+                            if keys.insert(key.clone()) {
+                                added.push(key);
                             }
                         }
                     }

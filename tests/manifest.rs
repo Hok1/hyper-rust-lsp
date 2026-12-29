@@ -1046,6 +1046,19 @@ fn prepared_scope_excludes_unrelated_siblings() {
         );
     }
     decl.push_str(&all.0[&lib]);
+    decl.push_str(
+        "
+pub mod user; pub mod worker;
+",
+    );
+    let user = format!("{ROOT}api/src/user.rs");
+    let worker = format!("{ROOT}api/src/worker.rs");
+    all.0
+        .insert(user.clone(), "pub fn check<T: super::Render>() {}".into());
+    all.0.insert(
+        worker.clone(),
+        "pub struct C; impl super::Render for C { fn draw(&self) {} }".into(),
+    );
     all.0.insert(lib.clone(), decl.into());
     let host = Arc::new(Host {
         epoch: 1.into(),
@@ -1188,9 +1201,9 @@ fn prepared_scope_excludes_unrelated_siblings() {
             assert_eq!(
                 rows,
                 if page.operation == Operation::Implementation {
-                    2
+                    3
                 } else {
-                    5
+                    7
                 }
             );
         }
@@ -1213,6 +1226,8 @@ fn prepared_scope_excludes_unrelated_siblings() {
                 .collect::<Vec<_>>(),
             [
                 (lib.as_str(), 9),
+                (user.as_str(), 0),
+                (worker.as_str(), 0),
                 (MAIN, 0),
                 (MAIN, 2),
                 (MAIN, 3),
