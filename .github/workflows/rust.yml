@@ -1,7 +1,7 @@
 name: Symbol differential
 on:
   push:
-    branches: [release/rust-symbol-seal-63]
+    branches: [release/rust-section-63]
 permissions:
   contents: read
 jobs:

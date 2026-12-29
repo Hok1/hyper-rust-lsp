@@ -199,7 +199,9 @@ fn only_proven_rust_payloads_authorize_symbol_visits() {
                 assert!(
                     prior
                         .host
-                        .prepare_projection("a", rust.analysis(), MARKER, &c)
+                        .prepare_section("a", rust.analysis(), MARKER, &c, &mut |_, _| Ok(
+                            ProjectionRole::Member
+                        ))
                         .unwrap()
                         .is_none()
                 );
@@ -212,7 +214,9 @@ fn only_proven_rust_payloads_authorize_symbol_visits() {
             let h = s.handle_with_files(host.clone());
             let scope = h
                 .host
-                .prepare_projection("a", rust.analysis(), MARKER, &c)
+                .prepare_section("a", rust.analysis(), MARKER, &c, &mut |_, _| {
+                    Ok(ProjectionRole::Member)
+                })
                 .unwrap();
             if bad {
                 assert!(scope.is_none());
@@ -226,10 +230,15 @@ fn only_proven_rust_payloads_authorize_symbol_visits() {
                 revision: h.revision(),
                 proven_keys: Some(&keys),
             };
+            let mut plan = h
+                .host
+                .plan_projection(&scope, MARKER, q, &c)
+                .unwrap()
+                .unwrap();
             let mut n = 0;
             assert!(
                 h.host
-                    .visit_projected(&scope, MARKER, q, &c, &mut |uri, row| {
+                    .next_section(&scope, &mut plan, &c, &mut |uri, row| {
                         assert_eq!(uri, LIB);
                         n += 1;
                         let Projected::Saved(bytes) = row else {
@@ -243,10 +252,15 @@ fn only_proven_rust_payloads_authorize_symbol_visits() {
             );
             assert_eq!(n, 1);
             assert_eq!(rust.parses(), 0);
+            let mut plan = h
+                .host
+                .plan_projection(&scope, MARKER, q, &c)
+                .unwrap()
+                .unwrap();
             host.denied.store(true, Ordering::Release);
             assert!(
                 h.host
-                    .visit_projected(&scope, MARKER, q, &c, &mut |_, _| panic!())
+                    .next_section(&scope, &mut plan, &c, &mut |_, _| panic!())
                     .is_err()
             );
         }
