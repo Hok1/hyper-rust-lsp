@@ -1152,6 +1152,48 @@ fn prepared_scope_excludes_unrelated_siblings() {
         refs.operation = Operation::References;
         refs.include_declaration = Some(false);
         refs.limit = Some(200);
+        for operation in [Operation::References, Operation::Implementation] {
+            let mut page = refs.clone();
+            page.operation = operation;
+            page.limit = Some(1);
+            let (oracle, oh) = bind(session.clone());
+            let mut rows = 0;
+            loop {
+                let expected = collect(&oracle, &oh, &page, &c);
+                *host.trace.lock().unwrap() = Trace::default();
+                let got = collect(&p, &h, &page, &c);
+                let trace = std::mem::take(&mut *host.trace.lock().unwrap());
+                assert_eq!(
+                    serde_json::to_value(&got).unwrap(),
+                    serde_json::to_value(expected).unwrap()
+                );
+                let noise = trace
+                    .reads
+                    .iter()
+                    .filter(|uri| uri.contains("/noise"))
+                    .count();
+                println!(
+                    "relation {pass} {:?} reads={} unrelated={noise} entries={}",
+                    page.operation,
+                    trace.reads.len(),
+                    trace.entries
+                );
+                assert_eq!((noise, trace.entries), (0, 0));
+                rows += got.items.len();
+                page.cursor = got.next_cursor;
+                if page.cursor.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(
+                rows,
+                if page.operation == Operation::Implementation {
+                    2
+                } else {
+                    5
+                }
+            );
+        }
         let answer = collect(&p, &h, &refs, &c);
         println!(
             "reference control {pass} {:?} {:?}",
@@ -1219,6 +1261,16 @@ fn prepared_scope_excludes_unrelated_siblings() {
                 assert!(!prepared);
             } else {
                 assert!(prepared);
+            }
+            for operation in [Operation::Implementation, Operation::References] {
+                let mut request = ask.clone();
+                request.operation = operation;
+                request.include_declaration = Some(true);
+                assert_eq!(
+                    serde_json::to_value(collect(&candidate, &ch, &request, &c)).unwrap(),
+                    serde_json::to_value(collect(&oracle, &oh, &request, &c)).unwrap(),
+                    "{statement}"
+                );
             }
             let got = collect(&candidate, &ch, &ask, &c);
             assert_eq!(
