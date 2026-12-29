@@ -1736,3 +1736,88 @@ fn comment_banner_does_not_consume_ast_nodes() {
     );
     assert_eq!(rust.parses(), 1);
 }
+
+#[test]
+fn denied_or_cancelled_work_does_not_start_syn_or_poison_other_documents() {
+    let (rt, rust, budget) = setup();
+    let other = "file:///demo/src/other.rs";
+    let s = rt.session("bounded").unwrap();
+    let c = Cancellation::default();
+    let stop = Cancellation::default();
+    stop.cancel();
+    let extract = |uri: &str, c: &Cancellation| s.facts(&s.view(rust.analysis(), uri).unwrap(), c);
+    for prefix in ["///", "//!", "fn first(){}\n//", "/*\n//"] {
+        let code = format!("{prefix}{}\n{BASE}", "-".repeat(100_000));
+        rt.apply(&[saved(other, &code)]).unwrap();
+        let before = budget.in_use();
+        assert!(matches!(extract(other, &c), Err(Error::BudgetExceeded)));
+        assert_eq!(budget.in_use(), before);
+    }
+    assert!(matches!(extract(LIB, &stop), Err(Error::Cancelled)));
+    assert_eq!(rust.parses(), 0);
+    drop(extract(LIB, &c).unwrap());
+    rt.apply(&[saved(other, BASE)]).unwrap();
+    drop(extract(other, &c).unwrap());
+    drop(extract(other, &c).unwrap());
+    assert_eq!(rust.parses(), 2);
+}
+
+#[cfg(all(windows, target_pointer_width = "64"))]
+#[test]
+#[ignore = "CI starts a fresh Release process per input and budget"]
+fn admission_sample() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn K32GetProcessMemoryInfo(process: isize, counters: *mut u64, size: u32) -> i32;
+    }
+    let case = std::env::var("RUST_SAMPLE").unwrap();
+    let cap = std::env::var("RUST_BUDGET")
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    let real = include_str!("../src/lib.rs");
+    let text = match case.as_str() {
+        "real" => real.to_owned(),
+        "sparse" => format!("//{}\n{BASE}", "-".repeat(real.len() - BASE.len() - 3)),
+        "dense" => {
+            let mut t = String::new();
+            for n in 0..2500 {
+                t.push_str(&format!("pub fn item_{n}(){{}}\n"));
+            }
+            t.push_str("fn tail(){item_2499();}");
+            t.push_str(&" ".repeat(real.len() - t.len()));
+            t
+        }
+        _ => panic!(),
+    };
+    assert_eq!(text.len(), real.len());
+    let budget = Arc::new(Budget::new(cap));
+    {
+        let rt = Runtime::new("W", ROOT, budget.clone()).unwrap();
+        let rust = SharedRust::install(&rt, ROOT, "demo", 2_000_000).unwrap();
+        rt.apply(&[saved(LIB, &text)]).unwrap();
+        let s = rt.session("a").unwrap();
+        let v = s.view(rust.analysis(), LIB).unwrap();
+        let start = Instant::now();
+        let c = Cancellation::default();
+        let f = s.facts(&v, &c).unwrap();
+        let elapsed = start.elapsed();
+        drop(s.facts(&v, &c).unwrap());
+        assert_eq!(rust.parses(), 1);
+        // x64 PROCESS_MEMORY_COUNTERS: cb and PageFaultCount occupy the first u64.
+        let mut counters = [0_u64; 12];
+        // SAFETY: current process pseudo-handle, aligned writable 96-byte buffer.
+        unsafe {
+            assert_ne!(K32GetProcessMemoryInfo(-1, counters.as_mut_ptr(), 96), 0);
+        }
+        println!(
+            "admission case={case} cap={cap} source={} fact={} peak_lease={} peak_ws={} elapsed={elapsed:?}",
+            text.len(),
+            f.as_slice().len(),
+            budget.peak(),
+            counters[1]
+        );
+        assert!(budget.peak() <= cap);
+    }
+    assert_eq!(budget.in_use(), 0);
+}
