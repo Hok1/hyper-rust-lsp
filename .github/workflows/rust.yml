@@ -1,18 +1,74 @@
-name: Symbol differential
+name: Public source comparison
 on:
   push:
-    branches: [release/rust-section-63]
+    branches: [release/rust-section-aaw-63]
 permissions:
   contents: read
 jobs:
-  check:
+  probe:
     runs-on: windows-2025
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Hok1/Awesome-Agent-Workflow
+          ref: bd36090328ecf62f6df3fdef014335bd7d85352d
+          persist-credentials: false
+          path: public
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /desktop/src-tauri/**/*.rs
+            /desktop/src-tauri/**/Cargo.toml
+      - shell: python
+        run: |
+          import pathlib
+          root = pathlib.Path('public/desktop/src-tauri')
+          paths = sorted(p.relative_to(root).as_posix() for p in root.rglob('*') if p.is_file() and not p.is_symlink() and (p.suffix == '.rs' or p.name == 'Cargo.toml'))
+          pathlib.Path('snapshot.txt').write_text('\n'.join(paths),encoding='utf8')
+          print('sources',len(paths))
       - run: rustup update stable --no-self-update
-      - run: cargo +stable test --locked --features symbol-preview --test symbol_projection -- --nocapture
-      - run: rustup component add clippy --toolchain stable
-      - run: cargo +stable clippy --locked --offline --features symbol-preview --test symbol_projection -- -D warnings
-      - run: cargo +stable test --locked --offline --features symbol-preview --test shared --test manifest -- --test-threads=1
+      - run: rustc +stable --print cfg --target x86_64-pc-windows-msvc --test
+      - run: python isolate.py
+      - run: cargo +stable fetch --locked
+      - env:
+          MODE: seed
+        run: cargo +stable test --locked --offline --release --features sqlite --test manifest -- --exact public_snapshot --nocapture
+      - shell: python
+        run: |
+          import sqlite3,pathlib
+          p=pathlib.Path('target/symbol-db/index-v1.sqlite').resolve()
+          db=sqlite3.connect(p.as_uri()+'?mode=ro',uri=True)
+          print('disk seed',p.stat().st_size,db.execute("select count(*),sum(length(payload)),max(length(payload)) from shared_facts_v1").fetchone())
+          if db.execute("select count(*) from sqlite_master where name='candidate_section'").fetchone()[0]:
+              print('sections seed',db.execute("select count(*),sum(length(body)),max(length(body)) from candidate_section").fetchone())
+              print('holes seed',db.execute('select uri from candidate_doc left join candidate_section using(id) where body is null').fetchall()[:20])
+          db.close()
+      - env:
+          MODE: upgrade
+        run: cargo +stable test --locked --offline --release --features symbol-preview --test manifest -- --exact public_snapshot --nocapture
+      - shell: python
+        run: |
+          import sqlite3,pathlib
+          p=pathlib.Path('target/symbol-db/index-v1.sqlite').resolve()
+          db=sqlite3.connect(p.as_uri()+'?mode=ro',uri=True)
+          print('disk upgrade',p.stat().st_size,db.execute("select count(*),sum(length(payload)),max(length(payload)) from shared_facts_v1").fetchone())
+          if db.execute("select count(*) from sqlite_master where name='candidate_section'").fetchone()[0]:
+              print('sections upgrade',db.execute("select count(*),sum(length(body)),max(length(body)) from candidate_section").fetchone())
+              print('holes upgrade',db.execute('select uri from candidate_doc left join candidate_section using(id) where body is null').fetchall()[:20])
+          db.close()
+      - env:
+          MODE: reopen
+        run: cargo +stable test --locked --offline --release --features symbol-preview --test manifest -- --exact public_snapshot --nocapture
+      - shell: python
+        run: |
+          import sqlite3,pathlib
+          p=pathlib.Path('target/symbol-db/index-v1.sqlite').resolve()
+          db=sqlite3.connect(p.as_uri()+'?mode=ro',uri=True)
+          print('disk reopen',p.stat().st_size,db.execute("select count(*),sum(length(payload)),max(length(payload)) from shared_facts_v1").fetchone())
+          if db.execute("select count(*) from sqlite_master where name='candidate_section'").fetchone()[0]:
+              print('sections reopen',db.execute("select count(*),sum(length(body)),max(length(body)) from candidate_section").fetchone())
+              print('holes reopen',db.execute('select uri from candidate_doc left join candidate_section using(id) where body is null').fetchall()[:20])
+          db.close()
