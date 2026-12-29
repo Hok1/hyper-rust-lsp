@@ -1046,18 +1046,21 @@ fn prepared_scope_excludes_unrelated_siblings() {
         );
     }
     decl.push_str(&all.0[&lib]);
-    decl.push_str(
-        "
-pub mod user; pub mod worker;
-",
-    );
+    // The owner and both consumers live in separate terminal modules. Neither
+    // use nor impl spells the queried Render name, even as an import.
+    decl.push_str("\npub mod bridge; pub mod user; pub mod worker;\n");
+    let bridge = format!("{ROOT}api/src/bridge.rs");
+    all.0
+        .insert(bridge.clone(), "pub use super::Render as Pigment;".into());
     let user = format!("{ROOT}api/src/user.rs");
     let worker = format!("{ROOT}api/src/worker.rs");
-    all.0
-        .insert(user.clone(), "pub fn check<T: super::Render>() {}".into());
+    all.0.insert(
+        user.clone(),
+        "pub fn check<T: super::bridge::Pigment>() {}".into(),
+    );
     all.0.insert(
         worker.clone(),
-        "pub struct C; impl super::Render for C { fn draw(&self) {} }".into(),
+        "pub struct C; impl super::bridge::Pigment for C { fn draw(&self) {} }".into(),
     );
     all.0.insert(lib.clone(), decl.into());
     let host = Arc::new(Host {
@@ -1203,7 +1206,7 @@ pub mod user; pub mod worker;
                 if page.operation == Operation::Implementation {
                     3
                 } else {
-                    7
+                    8
                 }
             );
         }
@@ -1225,6 +1228,7 @@ pub mod user; pub mod worker;
                 .map(|it| (it.uri.as_str(), it.range.start.line))
                 .collect::<Vec<_>>(),
             [
+                (bridge.as_str(), 0),
                 (lib.as_str(), 9),
                 (user.as_str(), 0),
                 (worker.as_str(), 0),
