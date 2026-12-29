@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex};
 #[cfg(all(windows, feature = "sqlite"))]
 mod ready;
 pub(crate) mod shared;
+#[cfg(all(windows, feature = "symbol-preview"))]
+pub mod symbols;
 type Paths = std::collections::BTreeSet<String>;
 #[derive(Clone, Copy, Default)]
 struct Plan<'a> {

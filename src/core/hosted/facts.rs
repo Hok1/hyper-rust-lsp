@@ -290,10 +290,32 @@ pub(in crate::core) fn extract(
         serde_json::to_writer(&mut count, &leaf).map_err(failure)?;
         let boundary = u32::try_from(count.len).map_err(|_| Status::BudgetExceeded)?;
         serde_json::to_writer(&mut count, &hosted).map_err(failure)?;
+        #[cfg(all(windows, feature = "symbol-preview"))]
+        let original = count.len;
+        #[cfg(all(windows, feature = "symbol-preview"))]
+        crate::core::symbols::encode(&mut count, original, text, leaf.as_ref(), c).map_err(
+            |_| {
+                if c.cancelled() {
+                    Status::Cancelled
+                } else {
+                    Status::Error
+                }
+            },
+        )?;
         out.reserve_output(count.len).map_err(status)?;
         out.append(&boundary.to_le_bytes()).map_err(status)?;
         serde_json::to_writer(&mut *out, &leaf).map_err(failure)?;
         serde_json::to_writer(&mut *out, &hosted).map_err(failure)?;
+        #[cfg(all(windows, feature = "symbol-preview"))]
+        crate::core::symbols::encode(&mut *out, original, text, leaf.as_ref(), c).map_err(
+            |_| {
+                if c.cancelled() {
+                    Status::Cancelled
+                } else {
+                    Status::Error
+                }
+            },
+        )?;
         Ok(())
     })
     .map_err(|s| match s {
