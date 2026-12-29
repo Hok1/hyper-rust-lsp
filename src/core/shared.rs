@@ -97,6 +97,11 @@ impl SharedRust {
             }
             .to_string(),
         };
+        #[cfg(all(windows, feature = "sqlite"))]
+        let spec = Analysis {
+            config: format!("{}:symbol-names-1", spec.config),
+            ..spec
+        };
         let parses = Arc::new(AtomicUsize::new(0));
         let features = Features {
             target: target.clone(),

@@ -277,7 +277,7 @@ pub(in crate::core) fn extract(
         let hosted = (!hosted_overflow).then_some(&packet);
         #[cfg(all(windows, feature = "sqlite"))]
         if out.wants_candidate_keys() {
-            crate::core::ready::publish(file, leaf.as_ref(), out).map_err(status)?;
+            crate::core::ready::publish(file, leaf.as_ref(), c, out).map_err(status)?;
         }
         let mut count = Measure { len: 4, cancel: c };
         let failure = |_| {
@@ -290,6 +290,25 @@ pub(in crate::core) fn extract(
         serde_json::to_writer(&mut count, &leaf).map_err(failure)?;
         let boundary = u32::try_from(count.len).map_err(|_| Status::BudgetExceeded)?;
         serde_json::to_writer(&mut count, &hosted).map_err(failure)?;
+        #[cfg(all(windows, feature = "sqlite"))]
+        if out.wants_candidate_keys() && crate::core::symbols::proven(leaf.as_ref()) {
+            use crate::core::symbols::{MARKER, encode};
+            let error = |_| {
+                if c.cancelled() {
+                    Status::Cancelled
+                } else {
+                    Status::Error
+                }
+            };
+            let mut size = Measure { len: 0, cancel: c };
+            encode(&mut size, text, leaf.as_ref(), c).map_err(error)?;
+            let _lease = out.scratch(size.len).map_err(status)?;
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(size.len)
+                .map_err(|_| Status::BudgetExceeded)?;
+            encode(&mut buf, text, leaf.as_ref(), c).map_err(error)?;
+            out.candidate_section(MARKER, &buf).map_err(status)?;
+        }
         out.reserve_output(count.len).map_err(status)?;
         out.append(&boundary.to_le_bytes()).map_err(status)?;
         serde_json::to_writer(&mut *out, &leaf).map_err(failure)?;

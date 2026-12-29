@@ -1,6 +1,6 @@
 # Rust 共享文件事实 · Windows x64 v0.1.5
 
-基于 Rust v0.1.0 f72191734a039e792916dda49492cf7e59f79dcf。Cargo.toml、Cargo.lock、docs/CORE_REVISION 固定 Core e77194a6209502e9741ba494b35a529b4e1901f2。默认不启用 SQLite。
+基于 Rust v0.1.0 f72191734a039e792916dda49492cf7e59f79dcf。Cargo.toml、Cargo.lock、docs/CORE_REVISION 固定 Core 681feb2456226bc662d0d20cd92365472fd4ef07。默认不启用 SQLite。
 
 ## 复现
 
@@ -98,3 +98,13 @@ Windows sqlite 宿主先把完整授权的已保存源码用 SharedRust::analysi
 仅草稿变化时，宿主可保留无草稿时 handle.host.prepare_candidates(session_id, rust.analysis(), &cancel) 取得的 Core 成员证明。每次 revision 前进后用同一会话和可信清单重新 bind_with_files，在新 Provider 上调用 provider.rebind_candidates(&handle, session_id, &proof, &cancel)。Rust 会重新验证当前模块图与 cfg，纳入全部草稿。返回 false 时继续用新绑定完整求解。过期、取消或拒绝访问时丢弃结果，不能沿用旧句柄或旧语义。此路径仍需遍历清单核对模块拓扑。
 
 定向回归使用 cargo test --locked --offline --features sqlite --test manifest -- --exact prepared_scope_excludes_unrelated_siblings --nocapture。
+
+## Windows SQLite 工作区符号流
+
+支持 plan_names 的 Core 版本可在正常的已保存批次内同时写入独立声明段。完整导航与 Hosted 事实仍为 v24，Windows SQLite 分析配置追加 symbol-names-1。旧库用同一路径，宿主重新授权后以现有 facts_batch 流程在后台逐文件补建，不清库。未覆盖、库不可用或无可信摘要时沿用完整 H1 查询。损坏的同配置记录须按受影响 URI 失效后重建。
+
+1. 在可信保存态校准期间调用 provider.symbol_catalog(&handle, session_id, &cancel)。宿主提供与当前授权和连续监听代次绑定的 authorized_digest。Rust 重新核对 Cargo 根、清单、外部模块、cfg 和 URI 顺序。仅在所有可达文件的声明段都有效、非产出路径已由本次模型确认时返回 Some。草稿起步、不可证明的上下文及排序不等价返回 None 时走完整求解。
+2. 在同一绑定和 revision 内复用 Catalog，调用 catalog.stream(term, page_size, &cancel, |items, partial| { ...; Ok(()) })。非空查询先由 Core 匹配小写完整声明名的子串，仅取命中文件的声明段再按名称复核。空查询取所有声明段。按原文件和声明顺序回调，保留同名多项与 UTF-16 名称范围。页面是临时借用，消费者若需复制须自行计费。partial 表示 H1 语义缺口，不能从已读页数推断完整性。只有成功耗尽后的 Exhausted.total 才是本次实际输出总数，Partial 时不保证未知依赖的结果。
+3. 编辑、变更授权、监听失效、关闭会话或切换根后丢弃旧 Catalog。任何错误都撤掉本轮暂存及已展示的临时结果。取消、拒绝和过期不能继续，预算或缓存不可用时在当前有效授权下重走完整 H1。引用、定义、实现等不得借用符号流的覆盖证明。
+
+定向验证使用 cargo test --locked --offline --features sqlite --test manifest symbol_projection -- --test-threads=1。
