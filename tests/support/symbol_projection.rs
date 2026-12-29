@@ -132,6 +132,17 @@ fn stable_section_pages() {
                 .unwrap();
             assert!(q.cursor.is_none());
             assert_eq!(count, result.total);
+            // Each changed query must select declaration names before fetching payloads.
+            // A negative lookup cannot visit even one file's declaration section.
+            if !term.is_empty() {
+                let expected_sections = match term {
+                    "unused" => 0,
+                    "TAIL304" | "i\u{307}t" => 1,
+                    "SAME" | "s" => 2,
+                    _ => unreachable!(),
+                };
+                assert_eq!(result.sections, expected_sections, "{term:?}");
+            }
             if term == "SAME" {
                 assert_eq!(count, 2);
             }
