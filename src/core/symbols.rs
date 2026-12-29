@@ -280,6 +280,7 @@ impl Catalog<'_> {
             bytes: 0,
         };
         let needle = term.to_lowercase();
+        let _needle = self.h.reserve(needle.capacity())?;
         loop {
             let mut staged = None;
             if !self

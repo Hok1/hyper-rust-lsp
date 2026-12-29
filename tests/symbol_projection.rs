@@ -137,7 +137,7 @@ fn stable_section_pages() {
             if term == "SAME" {
                 assert_eq!(count, 2);
             }
-            if term == "" {
+            if term.is_empty() {
                 assert_eq!(count, 310);
             }
         }
